@@ -518,12 +518,7 @@ function importBranchesFromRows(rows, stats) {
   }
 }
 
-function exportInventoryExcel() {
-  if (typeof XLSX === 'undefined') {
-    showToast('مكتبة الإكسيل غير محمّلة — تحقق من الاتصال', 'error');
-    return;
-  }
-
+function buildExcelWorkbook() {
   const booksSheet = [
     ['المجموعة', 'عنوان الكتاب', 'المخزون'],
     ...books.map(b => [getGroupName(b.groupId), b.title, b.stock]),
@@ -534,13 +529,38 @@ function exportInventoryExcel() {
     ...branches.map(b => [b.name]),
   ];
 
+  const sortedTx = [...transactions].reverse();
+  const transactionsSheet = [
+    ['#', 'التاريخ والوقت', 'المجموعة', 'عنوان الكتاب', 'الفرع', 'المستلم / المسلّم', 'النوع', 'العدد', 'ملاحظات'],
+    ...sortedTx.map((tx, i) => [
+      sortedTx.length - i,
+      formatDate(tx.date),
+      tx.groupName || getGroupName(tx.groupId),
+      tx.bookTitle,
+      tx.branch,
+      tx.handledBy,
+      tx.type === 'IN' ? 'استلام (IN)' : 'تسليم (OUT)',
+      tx.quantity,
+      tx.notes || '',
+    ]),
+  ];
+
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(booksSheet), 'الكتب');
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(branchesSheet), 'الفروع');
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(transactionsSheet), 'سجل العمليات');
+  return workbook;
+}
+
+function exportInventoryExcel() {
+  if (typeof XLSX === 'undefined') {
+    showToast('مكتبة الإكسيل غير محمّلة — تحقق من الاتصال', 'error');
+    return;
+  }
 
   const date = new Date().toISOString().slice(0, 10);
-  XLSX.writeFile(workbook, `المخزون_${date}.xlsx`);
-  showToast('تم تصدير ملف الإكسيل — عدّله وارفعه تاني');
+  XLSX.writeFile(buildExcelWorkbook(), `المخزون_${date}.xlsx`);
+  showToast('تم تصدير الإكسيل — الكتب والفروع وسجل العمليات');
 }
 
 async function importInventoryExcel(file) {
@@ -1624,47 +1644,7 @@ function initEventListeners() {
   });
 
   document.getElementById('btn-export-csv').addEventListener('click', () => {
-    if (transactions.length === 0) {
-      showToast('لا توجد عمليات للتصدير', 'error');
-      return;
-    }
-
-    const headers = ['ID', 'التاريخ والوقت', 'المجموعة', 'عنوان الكتاب', 'الفرع', 'المستلم / المسلّم', 'النوع', 'العدد', 'ملاحظات'];
-    const rows = transactions.map(tx => [
-      tx.id,
-      formatDate(tx.date),
-      tx.groupName || getGroupName(tx.groupId),
-      tx.bookTitle,
-      tx.branch,
-      tx.handledBy,
-      tx.type === 'IN' ? 'استلام (IN)' : 'تسليم (OUT)',
-      tx.quantity,
-      tx.notes || '',
-    ]);
-
-    const csvContent = [headers, ...rows]
-      .map(row => row.map(cell => {
-        const str = String(cell);
-        if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-          return '"' + str.replace(/"/g, '""') + '"';
-        }
-        return str;
-      }).join(','))
-      .join('\r\n');
-
-    const BOM = '\uFEFF';
-    const blob = new Blob([BOM + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    const now = new Date().toISOString().slice(0, 10);
-    link.href = url;
-    link.download = `سجل_العمليات_${now}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-
-    showToast('تم تصدير الملف بنجاح — افتحه في Excel');
+    exportInventoryExcel();
   });
 }
 

@@ -816,7 +816,7 @@ function renderGroupSelects() {
   const options = groups.map(g => `<option value="${g.id}">${escapeHtml(g.name)}</option>`).join('');
   const defaultOption = '<option value="">-- اختر المجموعة --</option>';
 
-  ['book-group', 'add-to-group-select', 'tx-group', 'edit-book-group'].forEach(id => {
+  ['book-group', 'add-to-group-select', 'edit-book-group'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
     const prev = el.value;
@@ -1024,63 +1024,207 @@ async function deleteBranch(id) {
   showToast('تم حذف الفرع');
 }
 
-// ─── Render: Transaction Form Dropdowns ───
-function renderTransactionDropdowns() {
-  const groupSelect = document.getElementById('tx-group');
-  const bookSelect = document.getElementById('tx-book');
-  const branchSelect = document.getElementById('tx-branch');
+// ─── Render: Transaction Form ───
+function captureTxFormState() {
+  const state = { groups: {}, books: {} };
+  document.querySelectorAll('#tx-groups-books-panel input[data-tx-group]').forEach(cb => {
+    state.groups[cb.dataset.txGroup] = cb.checked;
+  });
+  document.querySelectorAll('#tx-groups-books-panel input[data-tx-book]').forEach(cb => {
+    const id = cb.dataset.txBook;
+    const qtyEl = document.querySelector(`input[data-tx-qty="${id}"]`);
+    state.books[id] = { checked: cb.checked, qty: qtyEl?.value || '1' };
+  });
+  return state;
+}
 
-  const prevGroup = groupSelect.value;
-  const prevBook = bookSelect.value;
-  const prevBranch = branchSelect.value;
+function getSelectedTxItems() {
+  const items = [];
+  document.querySelectorAll('#tx-groups-books-panel input[data-tx-book]:checked').forEach(cb => {
+    const bookId = cb.dataset.txBook;
+    const qtyEl = document.querySelector(`input[data-tx-qty="${bookId}"]`);
+    const quantity = parseInt(qtyEl?.value, 10);
+    if (!isNaN(quantity) && quantity > 0) {
+      items.push({ bookId, quantity });
+    }
+  });
+  return items;
+}
 
-  renderGroupSelects();
-  if (prevGroup && groups.some(g => g.id === prevGroup)) groupSelect.value = prevGroup;
+function renderTransactionGroupsBooks(preserveState = null) {
+  const panel = document.getElementById('tx-groups-books-panel');
+  if (!panel) return;
 
-  const selectedGroup = groupSelect.value;
-  const filteredBooks = selectedGroup ? getBooksByGroup(selectedGroup) : [];
+  const state = preserveState || captureTxFormState();
 
-  bookSelect.innerHTML = '<option value="">-- اختر الكتاب --</option>' +
-    filteredBooks.map(b => `<option value="${b.id}">${escapeHtml(b.title)} (مخزون: ${b.stock})</option>`).join('');
+  if (groups.length === 0) {
+    panel.innerHTML = '<p class="text-slate-400 text-sm text-center py-4">لا توجد مجموعات — أضف مجموعة أولاً</p>';
+    updateStockHint();
+    return;
+  }
 
-  branchSelect.innerHTML = '<option value="">-- اختر الفرع --</option>' +
-    branches.map(b => `<option value="${b.id}">${escapeHtml(b.name)}</option>`).join('');
+  panel.innerHTML = groups.map(g => {
+    const gBooks = getBooksByGroup(g.id);
+    const groupChecked = state.groups[g.id] ? 'checked' : '';
+    const booksHtml = gBooks.length === 0
+      ? '<p class="text-xs text-slate-400 mr-8 py-2">لا توجد كتب في هذه المجموعة</p>'
+      : gBooks.map(b => {
+          const bookState = state.books[b.id] || {};
+          const checked = bookState.checked ? 'checked' : '';
+          const qty = bookState.qty ?? '1';
+          const qtyDisabled = bookState.checked ? '' : 'disabled';
+          return `
+            <div class="flex items-center gap-2 mr-6 sm:mr-8 py-2 border-t border-slate-100 first:border-0">
+              <input type="checkbox" data-tx-book="${b.id}" data-tx-book-group="${g.id}" ${checked}
+                class="accent-indigo-500 w-5 h-5 shrink-0" />
+              <div class="min-w-0 flex-1">
+                <p class="text-sm font-medium truncate">${escapeHtml(b.title)}</p>
+                <p class="text-xs text-slate-400">مخزون: <span class="text-indigo-600 font-semibold">${b.stock}</span></p>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <label class="text-xs text-slate-500">العدد</label>
+                <input type="number" data-tx-qty="${b.id}" min="1" value="${qty}" ${qtyDisabled}
+                  class="w-16 sm:w-20 glass rounded-lg px-2 py-2 text-sm text-center bg-white border border-slate-200 outline-none focus:ring-2 focus:ring-indigo-400/50 disabled:opacity-40 disabled:bg-slate-50" />
+              </div>
+            </div>
+          `;
+        }).join('');
 
-  if (prevBook && filteredBooks.some(b => b.id === prevBook)) bookSelect.value = prevBook;
-  if (prevBranch && branches.some(b => b.id === prevBranch)) branchSelect.value = prevBranch;
+    return `
+      <div class="rounded-xl border border-slate-200 overflow-hidden" data-tx-group-block="${g.id}">
+        <label class="flex items-center gap-3 cursor-pointer bg-indigo-50/60 px-3 py-3 hover:bg-indigo-50 transition touch-btn">
+          <input type="checkbox" data-tx-group="${g.id}" ${groupChecked} class="accent-indigo-600 w-5 h-5 shrink-0" />
+          <span class="font-semibold text-sm text-indigo-700">📦 ${escapeHtml(g.name)}</span>
+          <span class="text-xs text-slate-400 mr-auto">(${gBooks.length} كتاب)</span>
+        </label>
+        <div class="px-2 pb-2 bg-white/50">${booksHtml}</div>
+      </div>
+    `;
+  }).join('');
 
   updateStockHint();
 }
 
-function onTransactionGroupChange() {
-  const groupId = document.getElementById('tx-group').value;
-  const bookSelect = document.getElementById('tx-book');
-  const filteredBooks = groupId ? getBooksByGroup(groupId) : [];
+function renderTransactionDropdowns() {
+  const branchSelect = document.getElementById('tx-branch');
+  const prevBranch = branchSelect?.value;
+  const prevState = captureTxFormState();
 
-  bookSelect.innerHTML = '<option value="">-- اختر الكتاب --</option>' +
-    filteredBooks.map(b => `<option value="${b.id}">${escapeHtml(b.title)} (مخزون: ${b.stock})</option>`).join('');
+  renderTransactionGroupsBooks(prevState);
 
+  if (!branchSelect) return;
+  branchSelect.innerHTML = '<option value="">-- اختر الفرع --</option>' +
+    branches.map(b => `<option value="${b.id}">${escapeHtml(b.name)}</option>`).join('');
+
+  if (prevBranch && branches.some(b => b.id === prevBranch)) branchSelect.value = prevBranch;
+}
+
+function onTxPanelChange(e) {
+  const groupCb = e.target.closest('input[data-tx-group]');
+  if (groupCb) {
+    const groupId = groupCb.dataset.txGroup;
+    const checked = groupCb.checked;
+    document.querySelectorAll(`input[data-tx-book-group="${groupId}"]`).forEach(bookCb => {
+      bookCb.checked = checked;
+      const qtyInput = document.querySelector(`input[data-tx-qty="${bookCb.dataset.txBook}"]`);
+      if (qtyInput) {
+        qtyInput.disabled = !checked;
+        if (checked && (!qtyInput.value || parseInt(qtyInput.value, 10) < 1)) qtyInput.value = '1';
+      }
+    });
+    updateStockHint();
+    return;
+  }
+
+  const bookCb = e.target.closest('input[data-tx-book]');
+  if (bookCb) {
+    const bookId = bookCb.dataset.txBook;
+    const groupId = bookCb.dataset.txBookGroup;
+    const qtyInput = document.querySelector(`input[data-tx-qty="${bookId}"]`);
+    if (qtyInput) {
+      qtyInput.disabled = !bookCb.checked;
+      if (bookCb.checked && (!qtyInput.value || parseInt(qtyInput.value, 10) < 1)) qtyInput.value = '1';
+    }
+    syncGroupCheckbox(groupId);
+    updateStockHint();
+    return;
+  }
+
+  if (e.target.matches('input[data-tx-qty]')) {
+    updateStockHint();
+  }
+}
+
+function syncGroupCheckbox(groupId) {
+  const bookCbs = document.querySelectorAll(`input[data-tx-book-group="${groupId}"]`);
+  const groupCb = document.querySelector(`input[data-tx-group="${groupId}"]`);
+  if (!groupCb || !bookCbs.length) return;
+  const allChecked = [...bookCbs].every(cb => cb.checked);
+  const someChecked = [...bookCbs].some(cb => cb.checked);
+  groupCb.checked = allChecked;
+  groupCb.indeterminate = someChecked && !allChecked;
+}
+
+function toggleSelectAllTx() {
+  const panel = document.getElementById('tx-groups-books-panel');
+  const btn = document.getElementById('tx-expand-all');
+  if (!panel) return;
+
+  const allGroupCbs = panel.querySelectorAll('input[data-tx-group]');
+  const allBookCbs = panel.querySelectorAll('input[data-tx-book]');
+  const allSelected = [...allBookCbs].every(cb => cb.checked);
+
+  allGroupCbs.forEach(cb => { cb.checked = !allSelected; cb.indeterminate = false; });
+  allBookCbs.forEach(cb => {
+    cb.checked = !allSelected;
+    const qtyInput = document.querySelector(`input[data-tx-qty="${cb.dataset.txBook}"]`);
+    if (qtyInput) {
+      qtyInput.disabled = allSelected;
+      if (!allSelected) qtyInput.value = qtyInput.value || '1';
+    }
+  });
+
+  if (btn) btn.textContent = allSelected ? 'تحديد الكل' : 'إلغاء الكل';
   updateStockHint();
 }
 
 function updateStockHint() {
-  const bookId = document.getElementById('tx-book').value;
   const type = document.querySelector('input[name="tx-type"]:checked')?.value;
   const hint = document.getElementById('tx-stock-hint');
-  const book = getBookById(bookId);
+  const countEl = document.getElementById('tx-books-selected-count');
+  const items = getSelectedTxItems();
 
-  if (!book) {
-    hint.classList.add('hidden');
+  if (items.length === 0) {
+    hint?.classList.add('hidden');
+    countEl?.classList.add('hidden');
     return;
   }
 
-  hint.classList.remove('hidden');
-  if (type === 'OUT') {
-    hint.textContent = `المخزون المتاح: ${book.stock} — لا يمكن التسليم بأكثر من هذا العدد`;
-    hint.className = 'text-xs text-amber-600 mt-1.5';
+  const selectedGroups = new Set();
+  let totalQty = 0;
+  const insufficient = [];
+
+  items.forEach(({ bookId, quantity }) => {
+    const book = getBookById(bookId);
+    if (!book) return;
+    selectedGroups.add(book.groupId);
+    totalQty += quantity;
+    if (type === 'OUT' && quantity > book.stock) insufficient.push(book.title);
+  });
+
+  countEl?.classList.remove('hidden');
+  countEl.textContent = `${items.length} كتاب من ${selectedGroups.size} مجموعة — إجمالي العدد: ${totalQty}`;
+
+  hint?.classList.remove('hidden');
+  if (type === 'OUT' && insufficient.length > 0) {
+    hint.textContent = `مخزون غير كافٍ: ${insufficient.slice(0, 3).join('، ')}${insufficient.length > 3 ? '...' : ''}`;
+    hint.className = 'text-xs text-rose-600 mt-1 font-medium';
+  } else if (type === 'OUT') {
+    hint.textContent = 'سيُخصم العدد المحدد من مخزون كل كتاب';
+    hint.className = 'text-xs text-amber-600 mt-1';
   } else {
-    hint.textContent = `المخزون الحالي: ${book.stock} — سيزيد بعد الاستلام`;
-    hint.className = 'text-xs text-slate-400 mt-1.5';
+    hint.textContent = 'سيُضاف العدد المحدد لمخزون كل كتاب';
+    hint.className = 'text-xs text-slate-400 mt-1';
   }
 }
 
@@ -1405,61 +1549,76 @@ function initEventListeners() {
   document.getElementById('form-transaction').addEventListener('submit', async e => {
     e.preventDefault();
 
-    const bookId = document.getElementById('tx-book').value;
-    const groupId = document.getElementById('tx-group').value;
+    const items = getSelectedTxItems();
     const branchId = document.getElementById('tx-branch').value;
     const type = document.querySelector('input[name="tx-type"]:checked').value;
     const handledBy = document.getElementById('tx-person').value.trim();
-    const quantity = parseInt(document.getElementById('tx-quantity').value, 10);
     const notes = document.getElementById('tx-notes').value.trim();
 
-    if (!groupId) { showToast('يرجى اختيار المجموعة', 'error'); return; }
-    if (!bookId) { showToast('يرجى اختيار الكتاب', 'error'); return; }
-    if (!branchId) { showToast('يرجى اختيار الفرع', 'error'); return; }
-    if (!handledBy) { showToast('يرجى إدخال اسم الشخص', 'error'); return; }
-    if (isNaN(quantity) || quantity <= 0) { showToast('العدد يجب أن يكون أكبر من صفر', 'error'); return; }
-
-    const book = getBookById(bookId);
-    const branch = branches.find(b => b.id === branchId);
-    const group = getGroupById(groupId);
-    if (!book || !branch || !group) { showToast('بيانات غير صالحة', 'error'); return; }
-    if (book.groupId !== groupId) { showToast('الكتاب لا ينتمي لهذه المجموعة', 'error'); return; }
-
-    if (type === 'OUT' && quantity > book.stock) {
-      showToast(`لا يمكن التسليم! المخزون المتاح: ${book.stock} فقط`, 'error');
+    if (items.length === 0) {
+      const anyChecked = document.querySelector('#tx-groups-books-panel input[data-tx-book]:checked');
+      if (anyChecked) {
+        showToast('حدد عدداً صحيحاً (أكبر من صفر) لكل كتاب محدد', 'error');
+      } else {
+        showToast('اختر كتاباً واحداً على الأقل وحدد العدد', 'error');
+      }
       return;
     }
+    if (!branchId) { showToast('يرجى اختيار الفرع', 'error'); return; }
+    if (!handledBy) { showToast('يرجى إدخال اسم الشخص', 'error'); return; }
 
-    if (type === 'IN') book.stock += quantity;
-    else book.stock -= quantity;
+    const branch = branches.find(b => b.id === branchId);
+    if (!branch) { showToast('بيانات غير صالحة', 'error'); return; }
 
-    const transaction = {
-      id: generateId(),
-      date: new Date().toISOString(),
-      groupId: group.id,
-      groupName: group.name,
-      bookId: book.id,
-      bookTitle: book.title,
-      branchId: branch.id,
-      branch: branch.name,
-      handledBy,
-      type,
-      quantity,
-      notes: notes || '',
-    };
+    for (const { bookId, quantity } of items) {
+      const book = getBookById(bookId);
+      if (!book) { showToast('بيانات غير صالحة', 'error'); return; }
+      if (type === 'OUT' && quantity > book.stock) {
+        showToast(`لا يمكن التسليم! "${book.title}": المخزون ${book.stock} والمطلوب ${quantity}`, 'error');
+        return;
+      }
+    }
 
-    transactions.push(transaction);
+    const txDate = new Date().toISOString();
+    let totalQty = 0;
+
+    for (const { bookId, quantity } of items) {
+      const book = getBookById(bookId);
+      const group = getGroupById(book.groupId);
+      if (type === 'IN') book.stock += quantity;
+      else book.stock -= quantity;
+      totalQty += quantity;
+
+      transactions.push({
+        id: generateId(),
+        date: txDate,
+        groupId: group?.id || book.groupId,
+        groupName: group?.name || getGroupName(book.groupId),
+        bookId: book.id,
+        bookTitle: book.title,
+        branchId: branch.id,
+        branch: branch.name,
+        handledBy,
+        type,
+        quantity,
+        notes: notes || '',
+      });
+    }
+
     await saveAllData();
 
     e.target.reset();
     document.querySelector('input[name="tx-type"][value="IN"]').checked = true;
-    document.getElementById('tx-quantity').value = '1';
+    renderTransactionGroupsBooks();
     renderAll();
-    showToast(type === 'IN' ? 'تم تسجيل الاستلام بنجاح' : 'تم تسجيل التسليم بنجاح');
+
+    const action = type === 'IN' ? 'استلام' : 'تسليم';
+    showToast(`تم تسجيل ${action} — ${items.length} كتاب · إجمالي ${totalQty} نسخة`);
   });
 
-  document.getElementById('tx-group').addEventListener('change', onTransactionGroupChange);
-  document.getElementById('tx-book').addEventListener('change', updateStockHint);
+  document.getElementById('tx-groups-books-panel')?.addEventListener('change', onTxPanelChange);
+  document.getElementById('tx-groups-books-panel')?.addEventListener('input', onTxPanelChange);
+  document.getElementById('tx-expand-all')?.addEventListener('click', toggleSelectAllTx);
   document.querySelectorAll('input[name="tx-type"]').forEach(r => {
     r.addEventListener('change', updateStockHint);
   });

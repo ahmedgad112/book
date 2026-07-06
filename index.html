@@ -24,6 +24,8 @@
     <h3 class="font-semibold text-sm mb-3">إعدادات البيانات</h3>
     <p id="data-file-status-sheet" class="text-xs text-slate-500 mb-4 leading-relaxed">جاري التحميل...</p>
     <div class="space-y-2">
+      <button id="btn-export-excel-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📥 تصدير إكسيل (كتب ومخزون)</button>
+      <button id="btn-import-excel-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📤 رفع إكسيل</button>
       <button id="btn-link-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">🔗 ربط ملف data.json</button>
       <button id="btn-export-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">💾 تصدير data.json</button>
       <button id="btn-import-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📂 استيراد data.json</button>
@@ -55,12 +57,15 @@
       </nav>
 
       <div class="mt-auto pt-4 border-t border-slate-200 space-y-2 px-2">
-        <p class="text-xs text-slate-400 font-medium">ملف البيانات (data.json)</p>
+        <p class="text-xs text-slate-400 font-medium">ملفات البيانات</p>
         <p id="data-file-status" class="text-xs text-slate-500 leading-relaxed">جاري التحميل...</p>
-        <button id="btn-link-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">🔗 ربط ملف data.json</button>
+        <button id="btn-export-excel" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📥 تصدير إكسيل</button>
+        <button id="btn-import-excel" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📤 رفع إكسيل</button>
+        <button id="btn-link-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">🔗 ربط data.json</button>
         <button id="btn-export-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">💾 تصدير data.json</button>
         <button id="btn-import-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📂 استيراد data.json</button>
         <input type="file" id="input-import-json" accept=".json,application/json" class="hidden" />
+        <input type="file" id="input-import-excel" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" class="hidden" />
       </div>
     </aside>
 
@@ -186,6 +191,20 @@
       <section id="section-books" class="section fade-in">
         <h2 class="text-2xl font-bold mb-1">إدارة الكتب</h2>
         <p class="text-slate-400 text-sm mb-6">إضافة كتاب أو اختيار كتاب من القائمة لتعديله</p>
+
+        <div class="glass rounded-2xl p-4 md:p-6 mb-6 border border-indigo-100">
+          <h3 class="font-semibold text-sm mb-1">📊 استيراد وتصدير إكسيل</h3>
+          <p class="text-xs text-slate-500 mb-4 leading-relaxed">نزّل ملف الإكسيل، عدّل المجموعات والكتب والمخزون والفروع في Excel، ثم ارفعه تاني وهيتحدّث تلقائياً</p>
+          <div class="flex flex-col sm:flex-row gap-3">
+            <button type="button" id="btn-export-excel-main" class="btn-primary flex-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 transition px-5 py-3.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
+              <span>📥</span> تصدير إكسيل
+            </button>
+            <button type="button" id="btn-import-excel-main" class="btn-primary flex-1 bg-indigo-500 hover:bg-indigo-600 active:bg-indigo-700 transition px-5 py-3.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
+              <span>📤</span> رفع إكسيل
+            </button>
+          </div>
+          <p class="text-xs text-slate-400 mt-3">الملف فيه ورقتين: <strong>الكتب</strong> (المجموعة، العنوان، المخزون) و <strong>الفروع</strong></p>
+        </div>
 
         <div id="book-edit-panel" class="hidden glass rounded-2xl p-6 mb-6 max-w-xl border-2 border-indigo-300">
           <div class="flex justify-between items-center mb-4">
@@ -411,6 +430,7 @@
     </div>
   </nav>
 
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

@@ -256,6 +256,207 @@ function importJsonData(file) {
   reader.readAsText(file, 'UTF-8');
 }
 
+// ─── Excel Import/Export ───
+function normalizeHeaderCell(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function findColumnIndex(headers, aliases) {
+  for (let i = 0; i < headers.length; i++) {
+    const cell = normalizeHeaderCell(headers[i]);
+    if (!cell) continue;
+    if (aliases.some(alias => cell === alias || cell.includes(alias))) return i;
+  }
+  return -1;
+}
+
+function isTransactionHeaders(headers) {
+  const joined = headers.map(normalizeHeaderCell).join('|');
+  return joined.includes('النوع') || joined.includes('المستلم') || joined.includes('type');
+}
+
+function findOrCreateGroup(name) {
+  const trimmed = name.trim();
+  let group = groups.find(g => g.name.toLowerCase() === trimmed.toLowerCase());
+  if (group) return { group, created: false };
+  group = { id: generateId(), name: trimmed };
+  groups.push(group);
+  return { group, created: true };
+}
+
+function upsertBook(groupId, title, stock) {
+  const key = title.toLowerCase();
+  const existing = books.find(b => b.groupId === groupId && b.title.toLowerCase() === key);
+  if (existing) {
+    existing.title = title;
+    existing.stock = stock;
+    return 'updated';
+  }
+  books.push({ id: generateId(), title, stock, groupId });
+  return 'added';
+}
+
+function importBooksFromRows(rows, stats) {
+  if (!rows.length) return;
+
+  const headers = rows[0].map(cell => String(cell ?? ''));
+  if (isTransactionHeaders(headers)) {
+    throw new Error('transaction_file');
+  }
+
+  const groupCol = findColumnIndex(headers, ['المجموعة', 'اسم المجموعة', 'group']);
+  const titleCol = findColumnIndex(headers, ['عنوان الكتاب', 'الكتاب', 'book', 'title']);
+  const stockCol = findColumnIndex(headers, ['المخزون', 'العدد', 'stock', 'quantity', 'الكمية']);
+
+  if (titleCol === -1) return;
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || !row.some(cell => String(cell ?? '').trim())) continue;
+
+    const title = String(row[titleCol] ?? '').trim();
+    if (!title) {
+      stats.rowsSkipped++;
+      continue;
+    }
+
+    let groupName = groupCol !== -1 ? String(row[groupCol] ?? '').trim() : '';
+    if (!groupName) groupName = 'عام';
+
+    const stockRaw = stockCol !== -1 ? row[stockCol] : 0;
+    const stock = parseInt(stockRaw, 10);
+    if (isNaN(stock) || stock < 0) {
+      stats.rowsSkipped++;
+      continue;
+    }
+
+    const { group, created } = findOrCreateGroup(groupName);
+    if (created) stats.groupsCreated++;
+
+    const result = upsertBook(group.id, title, stock);
+    if (result === 'added') stats.booksAdded++;
+    else stats.booksUpdated++;
+  }
+}
+
+function importBranchesFromRows(rows, stats) {
+  if (!rows.length) return;
+
+  const headers = rows[0].map(cell => String(cell ?? ''));
+  const branchCol = findColumnIndex(headers, ['اسم الفرع', 'الفرع', 'branch', 'فرع']);
+  const col = branchCol !== -1 ? branchCol : 0;
+  const hasHeader = branchCol !== -1;
+  const startRow = hasHeader ? 1 : 0;
+
+  for (let i = startRow; i < rows.length; i++) {
+    const row = rows[i];
+    const name = String(row[col] ?? '').trim();
+    if (!name) continue;
+
+    const exists = branches.some(b => b.name.toLowerCase() === name.toLowerCase());
+    if (exists) {
+      stats.branchesSkipped++;
+      continue;
+    }
+    branches.push({ id: generateId(), name });
+    stats.branchesAdded++;
+  }
+}
+
+function exportInventoryExcel() {
+  if (typeof XLSX === 'undefined') {
+    showToast('مكتبة الإكسيل غير محمّلة — تحقق من الاتصال', 'error');
+    return;
+  }
+
+  const booksSheet = [
+    ['المجموعة', 'عنوان الكتاب', 'المخزون'],
+    ...books.map(b => [getGroupName(b.groupId), b.title, b.stock]),
+  ];
+
+  const branchesSheet = [
+    ['اسم الفرع'],
+    ...branches.map(b => [b.name]),
+  ];
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(booksSheet), 'الكتب');
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(branchesSheet), 'الفروع');
+
+  const date = new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(workbook, `المخزون_${date}.xlsx`);
+  showToast('تم تصدير ملف الإكسيل — عدّله وارفعه تاني');
+}
+
+async function importInventoryExcel(file) {
+  if (!file) return;
+
+  if (typeof XLSX === 'undefined') {
+    showToast('مكتبة الإكسيل غير محمّلة — تحقق من الاتصال', 'error');
+    return;
+  }
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: 'array', codepage: 65001 });
+
+    const stats = {
+      booksAdded: 0,
+      booksUpdated: 0,
+      groupsCreated: 0,
+      branchesAdded: 0,
+      branchesSkipped: 0,
+      rowsSkipped: 0,
+    };
+
+    const booksSheetName = workbook.SheetNames.find(name => name === 'الكتب' || normalizeHeaderCell(name).includes('كتب'))
+      || workbook.SheetNames[0];
+
+    if (booksSheetName) {
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[booksSheetName], { header: 1, defval: '', raw: false });
+      importBooksFromRows(rows, stats);
+    }
+
+    const branchesSheetName = workbook.SheetNames.find(name => name === 'الفروع' || normalizeHeaderCell(name).includes('فروع'));
+    if (branchesSheetName) {
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[branchesSheetName], { header: 1, defval: '', raw: false });
+      importBranchesFromRows(rows, stats);
+    }
+
+    const totalChanges = stats.booksAdded + stats.booksUpdated + stats.branchesAdded + stats.groupsCreated;
+    if (totalChanges === 0 && stats.rowsSkipped > 0) {
+      showToast('لم يُستورد شيء — تأكد من أعمدة الملف (المجموعة، عنوان الكتاب، المخزون)', 'error');
+      return;
+    }
+    if (totalChanges === 0) {
+      showToast('الملف فارغ أو لا يحتوي بيانات صالحة', 'error');
+      return;
+    }
+
+    await saveAllData();
+    renderAll();
+
+    const parts = [];
+    if (stats.booksAdded) parts.push(`${stats.booksAdded} كتاب جديد`);
+    if (stats.booksUpdated) parts.push(`${stats.booksUpdated} كتاب محدّث`);
+    if (stats.groupsCreated) parts.push(`${stats.groupsCreated} مجموعة`);
+    if (stats.branchesAdded) parts.push(`${stats.branchesAdded} فرع`);
+    if (stats.branchesSkipped) parts.push(`${stats.branchesSkipped} فرع موجود`);
+    showToast(`تم الاستيراد: ${parts.join(' · ')}`);
+  } catch (err) {
+    if (err.message === 'transaction_file') {
+      showToast('هذا ملف سجل عمليات — استخدم ملف المخزون (الكتب والفروع)', 'error');
+    } else {
+      showToast('تعذر قراءة الملف — استخدم ملف الإكسيل المُصدَّر من الموقع', 'error');
+    }
+  }
+}
+
+function triggerExcelImport() {
+  closeMobileMenu();
+  document.getElementById('input-import-excel').click();
+}
+
 // ─── Toast ───
 function showToast(message, type = 'success') {
   const toast = document.getElementById('toast');
@@ -867,6 +1068,22 @@ function initEventListeners() {
   document.getElementById('input-import-json').addEventListener('change', e => {
     importJsonData(e.target.files[0]);
     e.target.value = '';
+  });
+
+  document.getElementById('input-import-excel').addEventListener('change', e => {
+    importInventoryExcel(e.target.files[0]);
+    e.target.value = '';
+  });
+
+  ['btn-export-excel', 'btn-export-excel-main', 'btn-export-excel-sheet'].forEach(id => {
+    document.getElementById(id)?.addEventListener('click', () => {
+      closeMobileMenu();
+      exportInventoryExcel();
+    });
+  });
+
+  ['btn-import-excel', 'btn-import-excel-main', 'btn-import-excel-sheet'].forEach(id => {
+    document.getElementById(id)?.addEventListener('click', triggerExcelImport);
   });
 
   document.getElementById('books-list').addEventListener('click', e => {

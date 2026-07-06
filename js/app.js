@@ -18,6 +18,14 @@ let groups = [];
 let transactions = [];
 let jsonFileHandle = null;
 let editingBookId = null;
+let currentLastUpdated = null;
+let isApplyingRemote = false;
+let saveQueue = Promise.resolve();
+let syncIntervalId = null;
+const SYNC_INTERVAL_MS = 5000;
+const IDB_NAME = 'bookstor_db';
+const IDB_STORE = 'kv';
+const IDB_HANDLE_KEY = 'jsonFileHandle';
 
 // ─── Data Payload ───
 function buildDataPayload() {
@@ -81,6 +89,66 @@ function isNewer(source, target) {
   return new Date(source.lastUpdated) > new Date(target.lastUpdated);
 }
 
+// ─── IndexedDB (حفظ ربط الملف بين الجلسات) ───
+function openIdb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSet(key, value) {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function persistFileHandle(handle) {
+  if (!handle) return;
+  try {
+    await idbSet(IDB_HANDLE_KEY, handle);
+    localStorage.setItem(STORAGE_KEYS.fileHandle, '1');
+  } catch { /* ignore */ }
+}
+
+async function restoreLinkedFileHandle() {
+  try {
+    const handle = await idbGet(IDB_HANDLE_KEY);
+    if (!handle || typeof handle.queryPermission !== 'function') return;
+
+    let perm = await handle.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') perm = await handle.requestPermission({ mode: 'readwrite' });
+    if (perm === 'granted') jsonFileHandle = handle;
+  } catch { /* ignore */ }
+}
+
+async function readLinkedFileData() {
+  if (!jsonFileHandle) return null;
+  try {
+    const file = await jsonFileHandle.getFile();
+    const data = JSON.parse(await file.text());
+    return validateData(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 // ─── JSON File Persistence ───
 async function writeToLinkedFile(payload) {
   if (!jsonFileHandle) return false;
@@ -89,12 +157,10 @@ async function writeToLinkedFile(payload) {
     const writable = await jsonFileHandle.createWritable();
     await writable.write(JSON.stringify(payload, null, 2));
     await writable.close();
-    updateFileStatus('مرتبط بـ data.json — يُحفظ تلقائياً');
     return true;
   } catch {
     jsonFileHandle = null;
     localStorage.removeItem(STORAGE_KEYS.fileHandle);
-    updateFileStatus('انقطع ربط الملف — أعد الربط أو صدّر يدوياً');
     return false;
   }
 }
@@ -112,17 +178,59 @@ function downloadJsonFile(payload) {
 }
 
 async function saveAllData() {
-  const payload = buildDataPayload();
-  saveToLocalStorage();
-  await writeToLinkedFile(payload);
+  saveQueue = saveQueue.then(async () => {
+    const payload = buildDataPayload();
+    currentLastUpdated = payload.lastUpdated;
+    saveToLocalStorage();
+    await writeToLinkedFile(payload);
+    updateSyncUI('saved');
+  });
+  return saveQueue;
+}
+
+function updateSyncUI(mode = 'idle') {
+  const linked = !!jsonFileHandle;
+  let text = '';
+  let color = 'text-slate-500';
+
+  if (mode === 'saved') {
+    text = linked
+      ? '🟢 محفوظ ومتزامن — كل التغييرات تظهر على كل الأجهزة المرتبطة'
+      : '🟡 محفوظ محلياً — اربط data.json للمزامنة بين الأجهزة';
+    color = linked ? 'text-emerald-600' : 'text-amber-600';
+  } else if (mode === 'pulled') {
+    text = '🔄 تم تحديث البيانات من مصدر آخر';
+    color = 'text-indigo-600';
+  } else if (linked) {
+    text = '🟢 متصل بملف data.json — المزامنة التلقائية مفعّلة';
+    color = 'text-emerald-600';
+  } else {
+    text = '🟡 محفوظ في هذا المتصفح — اربط data.json (Drive) للمزامنة';
+    color = 'text-amber-600';
+  }
+
+  const els = [
+    document.getElementById('data-file-status'),
+    document.getElementById('data-file-status-sheet'),
+    document.getElementById('sync-status-mobile'),
+  ];
+  els.forEach(el => {
+    if (el) {
+      el.textContent = text;
+      el.className = el.id === 'sync-status-mobile'
+        ? `text-[10px] truncate ${color}`
+        : `text-xs leading-relaxed ${color}`;
+    }
+  });
 }
 
 function updateFileStatus(message) {
+  updateSyncUI('idle');
   const els = [
     document.getElementById('data-file-status'),
     document.getElementById('data-file-status-sheet'),
   ];
-  els.forEach(el => { if (el) el.textContent = message; });
+  if (message) els.forEach(el => { if (el) el.textContent = message; });
 }
 
 const SECTION_TITLES = {
@@ -148,35 +256,81 @@ async function loadFromProjectJson() {
 async function loadData() {
   const localData = getLocalSnapshot();
   const fileData = await loadFromProjectJson();
+  const linkedData = await readLinkedFileData();
 
-  if (fileData && isNewer(fileData, localData)) {
-    applyData(fileData);
+  let best = localData;
+  if (fileData && isNewer(fileData, best)) best = fileData;
+  if (linkedData && isNewer(linkedData, best)) best = linkedData;
+
+  if (best) {
+    applyData(best);
+    currentLastUpdated = best.lastUpdated;
     saveToLocalStorage();
-    updateFileStatus('تم التحميل من data.json في المجلد');
+    updateSyncUI();
     return;
   }
 
-  if (localData) {
-    applyData(localData);
-    if (fileData) {
-      updateFileStatus('تم التحميل من المتصفح (أحدث من ملف المجلد)');
-    } else {
-      updateFileStatus('محفوظ في المتصفح — صدّر data.json لنقله لجهاز آخر');
-    }
-    return;
-  }
-
-  if (fileData) {
-    applyData(fileData);
-    saveToLocalStorage();
-    updateFileStatus('تم التحميل من data.json في المجلد');
-    return;
-  }
-
+  groups = [];
   books = [];
   branches = [];
   transactions = [];
-  updateFileStatus('لا توجد بيانات — ابدأ بالإضافة أو استورد data.json');
+  currentLastUpdated = null;
+  updateSyncUI();
+}
+
+async function applyRemoteData(data, source = 'remote') {
+  if (!data || !validateData(data)) return false;
+  if (data.lastUpdated === currentLastUpdated) return false;
+
+  isApplyingRemote = true;
+  applyData(data);
+  currentLastUpdated = data.lastUpdated;
+  saveToLocalStorage();
+  renderAll();
+  updateSyncUI('pulled');
+  isApplyingRemote = false;
+
+  if (source === 'tab') {
+    showToast('تم تحديث البيانات — تبويب آخر عدّل البيانات', 'info');
+  } else if (source === 'file') {
+    showToast('تم تحديث البيانات من الملف المتزامن', 'info');
+  }
+  return true;
+}
+
+async function syncPullFromRemote() {
+  if (isApplyingRemote || document.visibilityState === 'hidden') return;
+
+  const local = buildDataPayload();
+  const linkedData = await readLinkedFileData();
+  const fileData = await loadFromProjectJson();
+
+  let remote = null;
+  if (linkedData && isNewer(linkedData, local)) remote = linkedData;
+  if (fileData && isNewer(fileData, remote || local)) remote = fileData;
+
+  if (remote) await applyRemoteData(remote, 'file');
+}
+
+function onStorageSyncEvent(e) {
+  if (e.key !== STORAGE_KEYS.snapshot || !e.newValue) return;
+  try {
+    const data = JSON.parse(e.newValue);
+    applyRemoteData(data, 'tab');
+  } catch { /* ignore */ }
+}
+
+function initAutoSync() {
+  window.addEventListener('storage', onStorageSyncEvent);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncPullFromRemote();
+  });
+
+  window.addEventListener('focus', () => syncPullFromRemote());
+
+  if (syncIntervalId) clearInterval(syncIntervalId);
+  syncIntervalId = setInterval(syncPullFromRemote, SYNC_INTERVAL_MS);
 }
 
 async function linkDataFile() {
@@ -191,9 +345,9 @@ async function linkDataFile() {
       suggestedName: DATA_FILE_NAME,
       types: [{ description: 'JSON Data', accept: { 'application/json': ['.json'] } }],
     });
-    localStorage.setItem(STORAGE_KEYS.fileHandle, '1');
+    await persistFileHandle(jsonFileHandle);
     await saveAllData();
-    showToast('تم ربط الملف — كل التغييرات تُحفظ تلقائياً فيه');
+    showToast('تم الربط — كل تعديل هيتحفظ ويتزامن تلقائياً');
   } catch (err) {
     if (err.name !== 'AbortError') {
       showToast('تعذر ربط الملف', 'error');
@@ -209,6 +363,7 @@ async function reopenLinkedFile() {
       types: [{ description: 'JSON Data', accept: { 'application/json': ['.json'] } }],
       multiple: false,
     });
+    await persistFileHandle(jsonFileHandle);
     const file = await jsonFileHandle.getFile();
     const text = await file.text();
     const data = JSON.parse(text);
@@ -1356,7 +1511,10 @@ function initEventListeners() {
 
 // ─── Init ───
 document.addEventListener('DOMContentLoaded', async () => {
+  await restoreLinkedFileHandle();
   await loadData();
   initEventListeners();
+  initAutoSync();
   renderAll();
+  syncPullFromRemote();
 });

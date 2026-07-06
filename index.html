@@ -21,12 +21,12 @@
   <!-- Mobile settings sheet -->
   <div id="mobile-menu-sheet" class="hidden fixed bottom-0 left-0 right-0 z-[56] glass-strong rounded-t-3xl border-t border-slate-200 p-5 pb-8 safe-bottom md:hidden">
     <div class="w-10 h-1 bg-slate-300 rounded-full mx-auto mb-4"></div>
-    <h3 class="font-semibold text-sm mb-3">إعدادات البيانات</h3>
-    <p id="data-file-status-sheet" class="text-xs text-slate-500 mb-4 leading-relaxed">جاري التحميل...</p>
+    <h3 class="font-semibold text-sm mb-1">إعدادات البيانات والمزامنة</h3>
+    <p id="data-file-status-sheet" class="text-xs text-slate-500 mb-3 leading-relaxed">جاري التحميل...</p>
+    <button id="btn-link-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium text-indigo-600 mb-2">🔗 ربط data.json للمزامنة</button>
     <div class="space-y-2">
-      <button id="btn-export-excel-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📥 تصدير إكسيل (كتب ومخزون)</button>
+      <button id="btn-export-excel-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📥 تصدير إكسيل</button>
       <button id="btn-import-excel-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📤 رفع إكسيل</button>
-      <button id="btn-link-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">🔗 ربط ملف data.json</button>
       <button id="btn-export-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">💾 تصدير data.json</button>
       <button id="btn-import-json-sheet" class="mobile-sheet-btn w-full text-right px-4 py-3.5 rounded-xl glass text-sm font-medium">📂 استيراد data.json</button>
     </div>
@@ -59,11 +59,11 @@
       <div class="mt-auto pt-4 border-t border-slate-200 space-y-2 px-2">
         <p class="text-xs text-slate-400 font-medium">ملفات البيانات</p>
         <p id="data-file-status" class="text-xs text-slate-500 leading-relaxed">جاري التحميل...</p>
-        <button id="btn-export-excel" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📥 تصدير إكسيل</button>
-        <button id="btn-import-excel" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📤 رفع إكسيل</button>
-        <button id="btn-link-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">🔗 ربط data.json</button>
+        <button id="btn-link-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs font-medium text-indigo-600">🔗 ربط data.json للمزامنة</button>
         <button id="btn-export-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">💾 تصدير data.json</button>
         <button id="btn-import-json" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📂 استيراد data.json</button>
+        <button id="btn-export-excel" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📥 تصدير إكسيل</button>
+        <button id="btn-import-excel" class="w-full text-right px-3 py-2 rounded-lg glass hover:bg-slate-100 transition text-xs">📤 رفع إكسيل</button>
         <input type="file" id="input-import-json" accept=".json,application/json" class="hidden" />
         <input type="file" id="input-import-excel" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" class="hidden" />
       </div>
@@ -77,7 +77,7 @@
         <div class="flex items-center justify-between gap-3">
           <div class="min-w-0">
             <h1 id="mobile-page-title" class="font-bold text-base truncate">لوحة التحكم</h1>
-            <p class="text-xs text-slate-400 truncate">نظام استلام وتسليم الكتب</p>
+            <p id="sync-status-mobile" class="text-[10px] text-slate-400 truncate">جاري التحميل...</p>
           </div>
           <button type="button" id="btn-mobile-menu" class="touch-btn shrink-0 w-11 h-11 flex items-center justify-center rounded-xl glass text-lg active:scale-95 transition-transform" aria-label="الإعدادات">⚙️</button>
         </div>

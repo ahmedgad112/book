@@ -1,6 +1,7 @@
 // ─── Storage Keys ───
 const STORAGE_KEYS = {
   books: 'bookstor_books',
+  kits: 'bookstor_kits',
   branches: 'bookstor_branches',
   groups: 'bookstor_groups',
   transactions: 'bookstor_transactions',
@@ -10,14 +11,22 @@ const STORAGE_KEYS = {
 
 const DATA_FILE_NAME = 'data.json';
 const DATA_VERSION = 1;
+const KIT_TYPES = ['Arduino', 'IOT'];
 
 // ─── State ───
 let books = [];
+let kits = [];
 let branches = [];
 let groups = [];
 let transactions = [];
 let jsonFileHandle = null;
 let editingBookId = null;
+let editingKitId = null;
+let editingTxId = null;
+let viewingBranchId = null;
+let inventoryCounts = {};
+let inventoryShowMismatchOnly = false;
+let pageFilters = { groupId: '', itemKey: '', branchId: '' };
 let currentLastUpdated = null;
 let isApplyingRemote = false;
 let saveQueue = Promise.resolve();
@@ -34,6 +43,7 @@ function buildDataPayload() {
     lastUpdated: new Date().toISOString(),
     groups,
     books,
+    kits,
     branches,
     transactions,
   };
@@ -46,6 +56,7 @@ function validateData(data) {
 function applyData(data) {
   groups = data.groups || [];
   books = data.books || [];
+  kits = (data.kits || []).map(normalizeKit);
   branches = data.branches || [];
   transactions = data.transactions || [];
 }
@@ -55,6 +66,7 @@ function saveToLocalStorage() {
   localStorage.setItem(STORAGE_KEYS.snapshot, JSON.stringify(payload));
   localStorage.setItem(STORAGE_KEYS.groups, JSON.stringify(groups));
   localStorage.setItem(STORAGE_KEYS.books, JSON.stringify(books));
+  localStorage.setItem(STORAGE_KEYS.kits, JSON.stringify(kits));
   localStorage.setItem(STORAGE_KEYS.branches, JSON.stringify(branches));
   localStorage.setItem(STORAGE_KEYS.transactions, JSON.stringify(transactions));
 }
@@ -74,6 +86,7 @@ function getLocalSnapshot() {
       lastUpdated: null,
       groups: JSON.parse(localStorage.getItem(STORAGE_KEYS.groups)) || [],
       books: JSON.parse(localStorage.getItem(STORAGE_KEYS.books)) || [],
+      kits: JSON.parse(localStorage.getItem(STORAGE_KEYS.kits)) || [],
       branches: JSON.parse(localStorage.getItem(STORAGE_KEYS.branches)) || [],
       transactions: JSON.parse(localStorage.getItem(STORAGE_KEYS.transactions)) || [],
     };
@@ -237,9 +250,11 @@ const SECTION_TITLES = {
   dashboard: 'لوحة التحكم',
   groups: 'المجموعات',
   books: 'إدارة الكتب',
+  kits: 'إدارة الكتات',
   branches: 'إدارة الفروع',
   transaction: 'عملية جديدة',
   history: 'سجل العمليات',
+  inventory: 'جرد المخزون',
 };
 
 async function loadFromProjectJson() {
@@ -272,6 +287,7 @@ async function loadData() {
 
   groups = [];
   books = [];
+  kits = [];
   branches = [];
   transactions = [];
   currentLastUpdated = null;
@@ -494,6 +510,60 @@ function importBooksFromRows(rows, stats) {
   }
 }
 
+function upsertKit(kitType, title, stock) {
+  const type = normalizeKitType(kitType);
+  const key = title.toLowerCase();
+  const existing = kits.find(k => k.kitType === type && k.title.toLowerCase() === key);
+  if (existing) {
+    existing.title = title;
+    existing.stock = stock;
+    existing.kitType = type;
+    return 'updated';
+  }
+  kits.push({ id: generateId(), title, stock, kitType: type });
+  return 'added';
+}
+
+function importKitsFromRows(rows, stats) {
+  if (!rows.length) return;
+
+  const headers = rows[0].map(cell => String(cell ?? ''));
+  if (isTransactionHeaders(headers)) {
+    throw new Error('transaction_file');
+  }
+
+  const typeCol = findColumnIndex(headers, ['النوع', 'type', 'kit type', 'kittype']);
+  const titleCol = findColumnIndex(headers, ['اسم الكت', 'الكت', 'kit', 'title', 'عنوان']);
+  const stockCol = findColumnIndex(headers, ['المخزون', 'العدد', 'stock', 'quantity', 'الكمية']);
+
+  if (titleCol === -1) return;
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || !row.some(cell => String(cell ?? '').trim())) continue;
+
+    const title = String(row[titleCol] ?? '').trim();
+    if (!title) {
+      stats.rowsSkipped++;
+      continue;
+    }
+
+    const kitTypeRaw = typeCol !== -1 ? String(row[typeCol] ?? '').trim() : 'Arduino';
+    const kitType = normalizeKitType(kitTypeRaw);
+
+    const stockRaw = stockCol !== -1 ? row[stockCol] : 0;
+    const stock = parseInt(stockRaw, 10);
+    if (isNaN(stock) || stock < 0) {
+      stats.rowsSkipped++;
+      continue;
+    }
+
+    const result = upsertKit(kitType, title, stock);
+    if (result === 'added') stats.kitsAdded++;
+    else stats.kitsUpdated++;
+  }
+}
+
 function importBranchesFromRows(rows, stats) {
   if (!rows.length) return;
 
@@ -524,6 +594,11 @@ function buildExcelWorkbook() {
     ...books.map(b => [getGroupName(b.groupId), b.title, b.stock]),
   ];
 
+  const kitsSheet = [
+    ['النوع', 'اسم الكت', 'المخزون'],
+    ...kits.map(k => [k.kitType, k.title, k.stock]),
+  ];
+
   const branchesSheet = [
     ['اسم الفرع'],
     ...branches.map(b => [b.name]),
@@ -531,12 +606,13 @@ function buildExcelWorkbook() {
 
   const sortedTx = [...transactions].reverse();
   const transactionsSheet = [
-    ['#', 'التاريخ والوقت', 'المجموعة', 'عنوان الكتاب', 'الفرع', 'المستلم / المسلّم', 'النوع', 'العدد', 'ملاحظات'],
+    ['#', 'التاريخ والوقت', 'النوع', 'المجموعة', 'العنصر', 'الفرع', 'المستلم / المسلّم', 'IN/OUT', 'العدد', 'ملاحظات'],
     ...sortedTx.map((tx, i) => [
       sortedTx.length - i,
       formatDate(tx.date),
-      tx.groupName || getGroupName(tx.groupId),
-      tx.bookTitle,
+      getTxItemType(tx) === 'kit' ? 'كت' : 'كتاب',
+      getTxCategoryLabel(tx),
+      getTxItemTitle(tx),
       tx.branch,
       tx.handledBy,
       tx.type === 'IN' ? 'استلام (IN)' : 'تسليم (OUT)',
@@ -547,6 +623,7 @@ function buildExcelWorkbook() {
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(booksSheet), 'الكتب');
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(kitsSheet), 'الكتات');
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(branchesSheet), 'الفروع');
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(transactionsSheet), 'سجل العمليات');
   return workbook;
@@ -560,7 +637,7 @@ function exportInventoryExcel() {
 
   const date = new Date().toISOString().slice(0, 10);
   XLSX.writeFile(buildExcelWorkbook(), `المخزون_${date}.xlsx`);
-  showToast('تم تصدير الإكسيل — الكتب والفروع وسجل العمليات');
+  showToast('تم تصدير الإكسيل — الكتب والكتات والفروع وسجل العمليات');
 }
 
 async function importInventoryExcel(file) {
@@ -578,6 +655,8 @@ async function importInventoryExcel(file) {
     const stats = {
       booksAdded: 0,
       booksUpdated: 0,
+      kitsAdded: 0,
+      kitsUpdated: 0,
       groupsCreated: 0,
       branchesAdded: 0,
       branchesSkipped: 0,
@@ -592,13 +671,19 @@ async function importInventoryExcel(file) {
       importBooksFromRows(rows, stats);
     }
 
+    const kitsSheetName = workbook.SheetNames.find(name => name === 'الكتات' || normalizeHeaderCell(name).includes('كتات'));
+    if (kitsSheetName) {
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[kitsSheetName], { header: 1, defval: '', raw: false });
+      importKitsFromRows(rows, stats);
+    }
+
     const branchesSheetName = workbook.SheetNames.find(name => name === 'الفروع' || normalizeHeaderCell(name).includes('فروع'));
     if (branchesSheetName) {
       const rows = XLSX.utils.sheet_to_json(workbook.Sheets[branchesSheetName], { header: 1, defval: '', raw: false });
       importBranchesFromRows(rows, stats);
     }
 
-    const totalChanges = stats.booksAdded + stats.booksUpdated + stats.branchesAdded + stats.groupsCreated;
+    const totalChanges = stats.booksAdded + stats.booksUpdated + stats.kitsAdded + stats.kitsUpdated + stats.branchesAdded + stats.groupsCreated;
     if (totalChanges === 0 && stats.rowsSkipped > 0) {
       showToast('لم يُستورد شيء — تأكد من أعمدة الملف (المجموعة، عنوان الكتاب، المخزون)', 'error');
       return;
@@ -614,6 +699,8 @@ async function importInventoryExcel(file) {
     const parts = [];
     if (stats.booksAdded) parts.push(`${stats.booksAdded} كتاب جديد`);
     if (stats.booksUpdated) parts.push(`${stats.booksUpdated} كتاب محدّث`);
+    if (stats.kitsAdded) parts.push(`${stats.kitsAdded} كت جديد`);
+    if (stats.kitsUpdated) parts.push(`${stats.kitsUpdated} كت محدّث`);
     if (stats.groupsCreated) parts.push(`${stats.groupsCreated} مجموعة`);
     if (stats.branchesAdded) parts.push(`${stats.branchesAdded} فرع`);
     if (stats.branchesSkipped) parts.push(`${stats.branchesSkipped} فرع موجود`);
@@ -627,9 +714,16 @@ async function importInventoryExcel(file) {
   }
 }
 
-function triggerExcelImport() {
+function triggerFileImport(inputId) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  input.value = '';
+  input.click();
   closeMobileMenu();
-  document.getElementById('input-import-excel').click();
+}
+
+function triggerExcelImport() {
+  triggerFileImport('input-import-excel');
 }
 
 // ─── Toast ───
@@ -650,18 +744,27 @@ function switchSection(name) {
   closeMobileMenu();
   document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
   document.getElementById('section-' + name)?.classList.add('active');
+  const navSection = name === 'branch-detail' ? 'branches' : name;
   document.querySelectorAll('.nav-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.section === name);
+    btn.classList.toggle('active', btn.dataset.section === navSection);
   });
   document.querySelectorAll('.mobile-nav-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.section === name);
+    btn.classList.toggle('active', btn.dataset.section === navSection);
   });
   const pageTitle = document.getElementById('mobile-page-title');
-  if (pageTitle && SECTION_TITLES[name]) pageTitle.textContent = SECTION_TITLES[name];
+  if (pageTitle) {
+    if (name === 'branch-detail' && viewingBranchId) {
+      pageTitle.textContent = getBranchById(viewingBranchId)?.name || 'تفاصيل الفرع';
+    } else if (SECTION_TITLES[name]) {
+      pageTitle.textContent = SECTION_TITLES[name];
+    }
+  }
 
   if (window.innerWidth < 768) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
+
+  renderPageFilterBar();
 }
 
 function openMobileMenu() {
@@ -693,6 +796,43 @@ function getBookById(id) {
   return books.find(b => b.id === id);
 }
 
+function getKitById(id) {
+  return kits.find(k => k.id === id);
+}
+
+function getTxItemType(tx) {
+  return tx.itemType === 'kit' || tx.kitId ? 'kit' : 'book';
+}
+
+function getTxItemTitle(tx) {
+  return getTxItemType(tx) === 'kit' ? (tx.kitTitle || '—') : (tx.bookTitle || '—');
+}
+
+function getTxItemLabel(tx) {
+  return getTxItemType(tx) === 'kit' ? 'كت' : 'كتاب';
+}
+
+function normalizeKitType(value) {
+  const v = String(value ?? '').trim();
+  if (v.toLowerCase() === 'arduino' || v.toLowerCase() === 'ardoino') return 'Arduino';
+  if (v.toLowerCase() === 'iot') return 'IOT';
+  return KIT_TYPES.includes(v) ? v : 'Arduino';
+}
+
+function normalizeKit(kit) {
+  return {
+    id: kit.id,
+    title: kit.title,
+    stock: typeof kit.stock === 'number' ? kit.stock : parseInt(kit.stock, 10) || 0,
+    kitType: normalizeKitType(kit.kitType),
+  };
+}
+
+function getTxCategoryLabel(tx) {
+  if (getTxItemType(tx) === 'kit') return tx.kitType || '—';
+  return tx.groupName || getGroupName(tx.groupId);
+}
+
 function getGroupById(id) {
   return groups.find(g => g.id === id);
 }
@@ -702,8 +842,128 @@ function getGroupName(groupId) {
   return getGroupById(groupId)?.name || 'بدون مجموعة';
 }
 
+function getBranchById(id) {
+  return branches.find(b => b.id === id);
+}
+
+function getBranchTransactions(branchId) {
+  const branch = getBranchById(branchId);
+  if (!branch) return [];
+  return transactions.filter(tx =>
+    tx.branchId === branchId || (!tx.branchId && tx.branch === branch.name)
+  );
+}
+
+function getBranchDeliveryStats(branchId) {
+  const outTxs = getBranchTransactions(branchId).filter(tx => tx.type === 'OUT');
+  const orderKeys = new Set(outTxs.map(tx => tx.date));
+  const bookMap = new Map();
+
+  outTxs.forEach(tx => {
+    const key = getTxItemType(tx) === 'kit'
+      ? `kit:${tx.kitId || tx.kitTitle}`
+      : `book:${tx.bookId || tx.bookTitle}`;
+    const existing = bookMap.get(key) || {
+      bookId: tx.bookId,
+      kitId: tx.kitId,
+      itemType: getTxItemType(tx),
+      title: getTxItemTitle(tx),
+      groupName: getTxCategoryLabel(tx),
+      quantity: 0,
+    };
+    existing.quantity += tx.quantity;
+    bookMap.set(key, existing);
+  });
+
+  const books = [...bookMap.values()].sort((a, b) => b.quantity - a.quantity);
+  const totalCopies = outTxs.reduce((sum, tx) => sum + tx.quantity, 0);
+
+  return {
+    orderCount: orderKeys.size,
+    bookTypesCount: books.length,
+    totalCopies,
+    books,
+  };
+}
+
+function openBranchDetail(id) {
+  if (!getBranchById(id)) return;
+  viewingBranchId = id;
+  switchSection('branch-detail');
+  renderBranchDetail();
+}
+
+function closeBranchDetail() {
+  viewingBranchId = null;
+  switchSection('branches');
+}
+
+function renderBranchDetail() {
+  const branch = getBranchById(viewingBranchId);
+  if (!branch) {
+    closeBranchDetail();
+    return;
+  }
+
+  const stats = getBranchDeliveryStats(viewingBranchId);
+  const titleEl = document.getElementById('branch-detail-title');
+  const subtitleEl = document.getElementById('branch-detail-subtitle');
+  const ordersEl = document.getElementById('branch-stat-orders');
+  const booksEl = document.getElementById('branch-stat-books');
+  const copiesEl = document.getElementById('branch-stat-copies');
+  const listEl = document.getElementById('branch-books-list');
+  const emptyEl = document.getElementById('branch-books-empty');
+
+  if (titleEl) titleEl.textContent = branch.name;
+  if (subtitleEl) subtitleEl.textContent = 'ملخص التسليمات (OUT) لهذا الفرع';
+  if (ordersEl) ordersEl.textContent = stats.orderCount;
+  if (booksEl) booksEl.textContent = stats.bookTypesCount;
+  if (copiesEl) copiesEl.textContent = stats.totalCopies;
+
+  if (!listEl) return;
+
+  if (stats.books.length === 0) {
+    listEl.innerHTML = '';
+    emptyEl?.classList.remove('hidden');
+    return;
+  }
+
+  const visibleBooks = stats.books.filter(branchDetailBookPassesFilter);
+
+  if (visibleBooks.length === 0) {
+    listEl.innerHTML = pageFilterEmptyMessage();
+    emptyEl?.classList.add('hidden');
+    return;
+  }
+
+  emptyEl?.classList.add('hidden');
+  listEl.innerHTML = visibleBooks.map((book, i) => `
+    <div class="flex items-center justify-between gap-3 glass rounded-xl px-4 py-3">
+      <div class="min-w-0 flex-1">
+        <p class="text-xs text-slate-400 mb-0.5">#${i + 1}</p>
+        <p class="font-medium text-sm truncate">${escapeHtml(book.title)}</p>
+        <p class="text-xs text-indigo-600 mt-0.5">📦 ${escapeHtml(book.groupName)} · ${book.itemType === 'kit' ? 'كت' : 'كتاب'}</p>
+      </div>
+      <div class="text-left shrink-0">
+        <p class="text-xs text-slate-400">المُسلَّم</p>
+        <p class="text-xl font-bold text-rose-600">${book.quantity}</p>
+      </div>
+    </div>
+  `).join('');
+}
+
 function getBooksByGroup(groupId) {
   return books.filter(b => b.groupId === groupId);
+}
+
+function getKitsByType(kitType) {
+  return kits.filter(k => k.kitType === kitType);
+}
+
+function isKitDuplicateInType(kitType, title, excludeId = null) {
+  const type = normalizeKitType(kitType);
+  const key = title.toLowerCase();
+  return kits.some(k => k.kitType === type && k.title.toLowerCase() === key && k.id !== excludeId);
 }
 
 function isBookDuplicateInGroup(groupId, title, excludeId = null) {
@@ -712,7 +972,7 @@ function isBookDuplicateInGroup(groupId, title, excludeId = null) {
 }
 
 function getTotalStock() {
-  return books.reduce((sum, b) => sum + b.stock, 0);
+  return books.reduce((sum, b) => sum + b.stock, 0) + kits.reduce((sum, k) => sum + k.stock, 0);
 }
 
 function getTotalInOut() {
@@ -728,6 +988,204 @@ function escapeHtml(str) {
   const div = document.createElement('div');
   div.textContent = str;
   return div.innerHTML;
+}
+
+function normalizeFilterText(text) {
+  return String(text ?? '').trim().toLowerCase();
+}
+
+function getActiveSectionName() {
+  const active = document.querySelector('.section.active');
+  if (!active) return 'dashboard';
+  return active.id.replace('section-', '');
+}
+
+function hasActiveFilters() {
+  return !!(pageFilters.groupId || pageFilters.itemKey || pageFilters.branchId);
+}
+
+function bookPassesFilter(book) {
+  if (pageFilters.groupId && book.groupId !== pageFilters.groupId) return false;
+  if (pageFilters.itemKey?.startsWith('book:')) {
+    return pageFilters.itemKey === `book:${book.id}`;
+  }
+  if (pageFilters.itemKey?.startsWith('kit:')) return false;
+  return true;
+}
+
+function kitPassesFilter(kit) {
+  if (pageFilters.groupId) return false;
+  if (pageFilters.itemKey?.startsWith('kit:')) {
+    return pageFilters.itemKey === `kit:${kit.id}`;
+  }
+  if (pageFilters.itemKey?.startsWith('book:')) return false;
+  return true;
+}
+
+function groupPassesFilter(group) {
+  if (pageFilters.groupId && group.id !== pageFilters.groupId) return false;
+  if (pageFilters.itemKey?.startsWith('book:')) {
+    const book = getBookById(pageFilters.itemKey.slice(5));
+    return book?.groupId === group.id;
+  }
+  if (pageFilters.itemKey?.startsWith('kit:')) return false;
+  return true;
+}
+
+function txPassesFilter(tx) {
+  if (pageFilters.groupId) {
+    if (getTxItemType(tx) === 'kit') return false;
+    if (tx.groupId !== pageFilters.groupId) return false;
+  }
+  if (pageFilters.branchId) {
+    const branch = getBranchById(pageFilters.branchId);
+    if (!branch) return false;
+    if (tx.branchId !== pageFilters.branchId && tx.branch !== branch.name) return false;
+  }
+  if (pageFilters.itemKey) {
+    const [type, id] = pageFilters.itemKey.split(':');
+    if (type === 'book' && tx.bookId !== id) return false;
+    if (type === 'kit' && tx.kitId !== id) return false;
+  }
+  return true;
+}
+
+function branchPassesFilter(branch) {
+  if (pageFilters.branchId && branch.id !== pageFilters.branchId) return false;
+  return true;
+}
+
+function branchDetailBookPassesFilter(book) {
+  if (pageFilters.groupId && book.itemType !== 'kit') {
+    const g = getGroupById(pageFilters.groupId);
+    if (book.groupName !== g?.name && book.groupName !== getGroupName(pageFilters.groupId)) return false;
+  }
+  if (pageFilters.groupId && book.itemType === 'kit') return false;
+  if (pageFilters.itemKey?.startsWith('book:')) {
+    return book.itemType !== 'kit' && book.bookId === pageFilters.itemKey.slice(5);
+  }
+  if (pageFilters.itemKey?.startsWith('kit:')) {
+    return book.itemType === 'kit' && book.kitId === pageFilters.itemKey.slice(5);
+  }
+  return true;
+}
+
+function getVisibleBooksForFilter(bookList) {
+  return bookList.filter(bookPassesFilter);
+}
+
+function getVisibleKitsForFilter(kitList) {
+  return kitList.filter(kitPassesFilter);
+}
+
+function pageFilterEmptyMessage() {
+  return '<p class="text-slate-500 text-sm text-center py-6">لا توجد نتائج للفلتر المحدد</p>';
+}
+
+function getFilterSummaryText() {
+  const parts = [];
+  if (pageFilters.groupId) parts.push(getGroupById(pageFilters.groupId)?.name || 'مجموعة');
+  if (pageFilters.itemKey) {
+    const [type, id] = pageFilters.itemKey.split(':');
+    if (type === 'book') parts.push(getBookById(id)?.title || 'كتاب');
+    if (type === 'kit') parts.push(getKitById(id)?.title || 'كت');
+  }
+  if (pageFilters.branchId) parts.push(getBranchById(pageFilters.branchId)?.name || 'فرع');
+  return parts.length ? `فلتر نشط: ${parts.join(' · ')}` : '';
+}
+
+function updatePageFilterUI() {
+  const clearBtn = document.getElementById('page-filter-clear');
+  const hint = document.getElementById('page-filter-hint');
+  const active = hasActiveFilters();
+  clearBtn?.classList.toggle('hidden', !active);
+  if (hint) {
+    hint.classList.toggle('hidden', !active);
+    if (active) hint.textContent = getFilterSummaryText();
+  }
+}
+
+function clearPageFilters() {
+  pageFilters = { groupId: '', itemKey: '', branchId: '' };
+  ['filter-group', 'filter-item', 'filter-branch'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  updatePageFilterUI();
+  renderPageFilterBar();
+  renderAll();
+}
+
+function renderPageFilterBar() {
+  const section = getActiveSectionName();
+
+  const showGroup = ['dashboard', 'groups', 'books', 'inventory', 'transaction', 'history', 'branch-detail'].includes(section);
+  const showItem = ['dashboard', 'groups', 'books', 'kits', 'inventory', 'transaction', 'history', 'branch-detail'].includes(section);
+  const showBranch = ['dashboard', 'branches', 'history'].includes(section);
+
+  document.getElementById('filter-group-wrap')?.classList.toggle('hidden', !showGroup);
+  document.getElementById('filter-item-wrap')?.classList.toggle('hidden', !showItem);
+  document.getElementById('filter-branch-wrap')?.classList.toggle('hidden', !showBranch);
+
+  const visibleCount = [showGroup, showItem, showBranch].filter(Boolean).length;
+  const grid = document.getElementById('page-filter-grid');
+  if (grid) {
+    grid.className = `grid grid-cols-1 gap-2 md:gap-3${visibleCount >= 2 ? ' sm:grid-cols-2' : ''}${visibleCount >= 3 ? ' lg:grid-cols-3' : ''}`;
+  }
+
+  const groupSel = document.getElementById('filter-group');
+  if (groupSel && showGroup) {
+    const prev = pageFilters.groupId;
+    groupSel.innerHTML = '<option value="">كل المجموعات</option>'
+      + groups.map(g => `<option value="${g.id}">${escapeHtml(g.name)}</option>`).join('');
+    groupSel.value = prev && groups.some(g => g.id === prev) ? prev : '';
+    pageFilters.groupId = groupSel.value;
+  }
+
+  const branchSel = document.getElementById('filter-branch');
+  if (branchSel && showBranch) {
+    const prev = pageFilters.branchId;
+    branchSel.innerHTML = '<option value="">كل الفروع</option>'
+      + branches.map(b => `<option value="${b.id}">${escapeHtml(b.name)}</option>`).join('');
+    branchSel.value = prev && branches.some(b => b.id === prev) ? prev : '';
+    pageFilters.branchId = branchSel.value;
+  }
+
+  const itemSel = document.getElementById('filter-item');
+  if (itemSel && showItem) {
+    const prev = pageFilters.itemKey;
+    const booksForDropdown = pageFilters.groupId ? getBooksByGroup(pageFilters.groupId) : books;
+    const itemLabel = section === 'kits' ? 'كل الكتات' : section === 'books' ? 'كل الكتب' : 'الكل';
+    let html = `<option value="">${itemLabel}</option>`;
+
+    if (section !== 'kits' && booksForDropdown.length) {
+      html += '<optgroup label="📖 كتب">';
+      booksForDropdown.forEach(b => {
+        const gName = getGroupName(b.groupId);
+        html += `<option value="book:${b.id}">${escapeHtml(gName)} — ${escapeHtml(b.title)}</option>`;
+      });
+      html += '</optgroup>';
+    }
+
+    if (section !== 'books' && kits.length) {
+      html += '<optgroup label="📦 كتات">';
+      kits.forEach(k => {
+        html += `<option value="kit:${k.id}">${escapeHtml(k.kitType)} — ${escapeHtml(k.title)}</option>`;
+      });
+      html += '</optgroup>';
+    }
+
+    itemSel.innerHTML = html;
+    const validItem = prev && itemSel.querySelector(`option[value="${CSS.escape(prev)}"]`);
+    itemSel.value = validItem ? prev : '';
+    pageFilters.itemKey = itemSel.value;
+  }
+
+  updatePageFilterUI();
+}
+
+function applyPageFilter() {
+  renderAll();
 }
 
 function parseBatchBookLine(line, defaultStock) {
@@ -776,46 +1234,63 @@ function renderDashboard() {
   document.getElementById('stat-total-stock').textContent = getTotalStock();
   document.getElementById('stat-total-in').textContent = totalIn;
   document.getElementById('stat-total-out').textContent = totalOut;
-  document.getElementById('stat-books-count').textContent = books.length;
+  document.getElementById('stat-books-count').textContent = books.length + kits.length;
 
   const booksList = document.getElementById('dashboard-books-list');
-  if (books.length === 0) {
-    booksList.innerHTML = '<p class="text-slate-500">لا توجد كتب مسجلة</p>';
+  if (books.length === 0 && kits.length === 0) {
+    booksList.innerHTML = '<p class="text-slate-500">لا توجد كتب أو كتات مسجلة</p>';
   } else {
     const grouped = groups.map(g => {
-      const gBooks = getBooksByGroup(g.id);
+      const gBooks = getVisibleBooksForFilter(getBooksByGroup(g.id));
       if (gBooks.length === 0) return '';
       return `
         <div class="mb-3">
           <p class="text-xs text-indigo-600 font-medium mb-1.5">📦 ${escapeHtml(g.name)}</p>
           ${gBooks.map(b => `
             <div class="flex justify-between items-center glass rounded-lg px-3 py-2 mb-1">
-              <span class="truncate ml-2">${escapeHtml(b.title)}</span>
+              <span class="truncate ml-2">📖 ${escapeHtml(b.title)}</span>
               <span class="font-semibold text-indigo-600 shrink-0">${b.stock}</span>
             </div>
           `).join('')}
         </div>
       `;
     }).join('');
-    const ungrouped = books.filter(b => !b.groupId || !getGroupById(b.groupId));
-    const otherHtml = ungrouped.length ? `
+    const kitsByType = KIT_TYPES.map(type => {
+      const typeKits = getVisibleKitsForFilter(getKitsByType(type));
+      if (typeKits.length === 0) return '';
+      return `
+        <div class="mb-3">
+          <p class="text-xs text-violet-600 font-medium mb-1.5">🔧 ${escapeHtml(type)}</p>
+          ${typeKits.map(k => `
+            <div class="flex justify-between items-center glass rounded-lg px-3 py-2 mb-1">
+              <span class="truncate ml-2">📦 ${escapeHtml(k.title)}</span>
+              <span class="font-semibold text-violet-600 shrink-0">${k.stock}</span>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }).join('');
+    const ungroupedBooks = getVisibleBooksForFilter(
+      books.filter(b => !b.groupId || !getGroupById(b.groupId))
+    );
+    const otherHtml = ungroupedBooks.length ? `
       <div class="mb-3">
-        <p class="text-xs text-slate-400 font-medium mb-1.5">أخرى</p>
-        ${ungrouped.map(b => `
+        <p class="text-xs text-slate-400 font-medium mb-1.5">كتب أخرى</p>
+        ${ungroupedBooks.map(b => `
           <div class="flex justify-between items-center glass rounded-lg px-3 py-2 mb-1">
-            <span class="truncate ml-2">${escapeHtml(b.title)}</span>
+            <span class="truncate ml-2">📖 ${escapeHtml(b.title)}</span>
             <span class="font-semibold text-indigo-600 shrink-0">${b.stock}</span>
           </div>
         `).join('')}
       </div>
     ` : '';
-    booksList.innerHTML = grouped + otherHtml || '<p class="text-slate-500">لا توجد كتب مسجلة</p>';
+    booksList.innerHTML = grouped + kitsByType + otherHtml || (hasActiveFilters() ? pageFilterEmptyMessage() : '<p class="text-slate-500">لا توجد كتب أو كتات مسجلة</p>');
   }
 
   const recent = document.getElementById('dashboard-recent');
-  const last5 = [...transactions].reverse().slice(0, 5);
+  const last5 = [...transactions].reverse().filter(txPassesFilter).slice(0, 5);
   if (last5.length === 0) {
-    recent.innerHTML = '<p class="text-slate-500">لا توجد عمليات بعد</p>';
+    recent.innerHTML = hasActiveFilters() ? pageFilterEmptyMessage() : '<p class="text-slate-500">لا توجد عمليات بعد</p>';
   } else {
     recent.innerHTML = last5.map(tx => {
       const badge = tx.type === 'IN'
@@ -823,7 +1298,7 @@ function renderDashboard() {
         : '<span class="text-rose-600 text-xs">تسليم</span>';
       return `
         <div class="flex justify-between items-center glass rounded-lg px-3 py-2 text-xs">
-          <span class="truncate ml-2">${escapeHtml(tx.bookTitle)} — ${escapeHtml(tx.branch)}</span>
+          <span class="truncate ml-2">${escapeHtml(getTxItemTitle(tx))} — ${escapeHtml(tx.branch)}</span>
           <span>${badge} ×${tx.quantity}</span>
         </div>
       `;
@@ -845,8 +1320,22 @@ function renderGroupSelects() {
   });
 }
 
+function renderKitTypeSelects() {
+  const options = KIT_TYPES.map(t => `<option value="${t}">${t}</option>`).join('');
+  const defaultOption = '<option value="">-- اختر النوع --</option>';
+
+  ['kit-type', 'edit-kit-type'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const prev = el.value;
+    el.innerHTML = defaultOption + options;
+    if (prev && KIT_TYPES.includes(prev)) el.value = prev;
+  });
+}
+
 function renderGroups() {
   renderGroupSelects();
+  renderKitTypeSelects();
   const container = document.getElementById('groups-list');
   if (!container) return;
 
@@ -855,8 +1344,10 @@ function renderGroups() {
     return;
   }
 
-  container.innerHTML = groups.map(g => {
-    const gBooks = getBooksByGroup(g.id);
+  const html = groups.filter(groupPassesFilter).map(g => {
+    const gBooks = getVisibleBooksForFilter(getBooksByGroup(g.id));
+    if (hasActiveFilters() && gBooks.length === 0) return '';
+
     const booksHtml = gBooks.length === 0
       ? '<p class="text-xs text-slate-500 mr-3">لا توجد كتب في هذه المجموعة</p>'
       : gBooks.map(b => `
@@ -881,7 +1372,9 @@ function renderGroups() {
         <div class="space-y-2">${booksHtml}</div>
       </div>
     `;
-  }).join('');
+  }).filter(Boolean).join('');
+
+  container.innerHTML = html || pageFilterEmptyMessage();
 }
 
 async function deleteGroup(id) {
@@ -925,7 +1418,7 @@ function renderBooks() {
   };
 
   const sections = groups.map(g => {
-    const gBooks = getBooksByGroup(g.id);
+    const gBooks = getVisibleBooksForFilter(getBooksByGroup(g.id));
     if (gBooks.length === 0) return '';
     return `
       <div class="mb-4">
@@ -937,7 +1430,7 @@ function renderBooks() {
     `;
   }).join('');
 
-  const ungrouped = books.filter(b => !b.groupId || !getGroupById(b.groupId));
+  const ungrouped = getVisibleBooksForFilter(books.filter(b => !b.groupId || !getGroupById(b.groupId)));
   const otherSection = ungrouped.length ? `
     <div class="mb-4">
       <p class="text-sm font-semibold text-slate-400 mb-2">أخرى</p>
@@ -947,7 +1440,8 @@ function renderBooks() {
     </div>
   ` : '';
 
-  container.innerHTML = sections + otherSection;
+  const html = sections + otherSection;
+  container.innerHTML = html || pageFilterEmptyMessage();
 }
 
 function openBookEdit(id) {
@@ -1021,6 +1515,325 @@ async function deleteBook(id) {
   showToast('تم حذف الكتاب');
 }
 
+// ─── Render: Kits ───
+function renderKits() {
+  renderKitTypeSelects();
+  const container = document.getElementById('kits-list');
+  if (!container) return;
+
+  if (kits.length === 0) {
+    container.innerHTML = '<p class="text-slate-500 text-sm">لا توجد كتات. أضف كتات من نوع Arduino أو IOT.</p>';
+    return;
+  }
+
+  const kitRow = (k) => {
+    const isEditing = k.id === editingKitId;
+    return `
+      <div class="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 glass rounded-xl px-4 py-4 ${isEditing ? 'ring-2 ring-violet-400 bg-violet-50/50' : ''}" data-kit-row="${k.id}">
+        <div class="min-w-0 flex-1">
+          <p class="font-medium text-sm">${escapeHtml(k.title)}</p>
+          <p class="text-xs text-slate-400 mt-0.5">${escapeHtml(k.kitType)} · مخزون: <span class="text-violet-600 font-semibold">${k.stock}</span></p>
+        </div>
+        <div class="flex gap-2 w-full sm:w-auto sm:shrink-0 sm:mr-2">
+          <button data-edit-kit="${k.id}" class="btn-edit-kit flex-1 sm:flex-none text-violet-600 hover:text-violet-800 text-sm px-4 py-3 sm:py-1.5 rounded-xl sm:rounded-lg bg-violet-50 sm:bg-transparent hover:bg-violet-100 transition touch-btn font-medium">✏️ تعديل</button>
+          <button data-delete-kit="${k.id}" class="btn-delete-kit flex-1 sm:flex-none text-rose-600 hover:text-rose-700 text-sm px-4 py-3 sm:py-1.5 rounded-xl sm:rounded-lg bg-rose-50 sm:bg-transparent hover:bg-rose-100 transition touch-btn font-medium">🗑 حذف</button>
+        </div>
+      </div>
+    `;
+  };
+
+  const sections = KIT_TYPES.map(type => {
+    const typeKits = getVisibleKitsForFilter(getKitsByType(type));
+    if (typeKits.length === 0) return '';
+    return `
+      <div class="mb-4">
+        <p class="text-sm font-semibold text-violet-600 mb-2">🔧 ${escapeHtml(type)}</p>
+        <div class="space-y-2 mr-2">
+          ${typeKits.map(kitRow).join('')}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.innerHTML = sections || pageFilterEmptyMessage();
+}
+
+function openKitEdit(id) {
+  const kit = getKitById(id);
+  if (!kit) return;
+
+  editingKitId = id;
+  renderKitTypeSelects();
+
+  document.getElementById('edit-kit-id').value = kit.id;
+  document.getElementById('edit-kit-type').value = kit.kitType || 'Arduino';
+  document.getElementById('edit-kit-title').value = kit.title;
+  document.getElementById('edit-kit-stock').value = kit.stock;
+
+  const panel = document.getElementById('kit-edit-panel');
+  panel.classList.remove('hidden');
+  panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  renderKits();
+}
+
+function closeKitEdit() {
+  editingKitId = null;
+  document.getElementById('kit-edit-panel').classList.add('hidden');
+  document.getElementById('form-edit-kit').reset();
+  renderKits();
+}
+
+async function saveKitEdit(id, kitType, title, stock) {
+  const kit = getKitById(id);
+  if (!kit) return false;
+
+  const type = normalizeKitType(kitType);
+  if (!KIT_TYPES.includes(type)) { showToast('يرجى اختيار نوع صالح (Arduino أو IOT)', 'error'); return false; }
+  if (!title) { showToast('يرجى إدخال اسم الكت', 'error'); return false; }
+  if (isNaN(stock) || stock < 0) { showToast('المخزون يجب أن يكون رقماً موجباً أو صفر', 'error'); return false; }
+
+  if (isKitDuplicateInType(type, title, id)) {
+    showToast('اسم الكت موجود في هذا النوع مسبقاً', 'error');
+    return false;
+  }
+
+  kit.kitType = type;
+  kit.title = title;
+  kit.stock = stock;
+
+  transactions.forEach(tx => {
+    if (tx.kitId === id) {
+      tx.kitTitle = title;
+      tx.kitType = type;
+    }
+  });
+
+  await saveAllData();
+  return true;
+}
+
+async function deleteKit(id) {
+  const hasTx = transactions.some(tx => tx.kitId === id);
+  if (hasTx) {
+    showToast('لا يمكن حذف كت مرتبط بعمليات مسجلة', 'error');
+    return;
+  }
+  if (!confirm('هل أنت متأكد من حذف هذا الكت؟')) return;
+  if (editingKitId === id) closeKitEdit();
+  kits = kits.filter(k => k.id !== id);
+  await saveAllData();
+  renderAll();
+  showToast('تم حذف الكت');
+}
+
+// ─── Render: Inventory (جرد) ───
+function captureInventoryCounts() {
+  document.querySelectorAll('#inventory-list input[data-inventory-qty]').forEach(input => {
+    inventoryCounts[input.dataset.inventoryQty] = input.value;
+  });
+}
+
+function getInventoryDiff(item, isKit = false) {
+  const raw = inventoryCounts[item.id];
+  if (raw === undefined || raw === '') return null;
+  const physical = parseInt(raw, 10);
+  if (isNaN(physical)) return null;
+  return physical - item.stock;
+}
+
+function renderInventoryDiffBadge(item, isKit = false) {
+  const diff = getInventoryDiff(item, isKit);
+  if (diff === null) {
+    return '<span class="text-xs text-slate-400">—</span>';
+  }
+  if (diff === 0) {
+    return '<span class="text-xs font-medium text-emerald-600 bg-emerald-50 px-2 py-1 rounded-full">✓ مطابق</span>';
+  }
+  const sign = diff > 0 ? '+' : '';
+  const color = diff > 0 ? 'text-amber-600 bg-amber-50' : 'text-rose-600 bg-rose-50';
+  return `<span class="text-xs font-bold ${color} px-2 py-1 rounded-full">${sign}${diff}</span>`;
+}
+
+function updateInventorySummary() {
+  let matched = 0;
+  let mismatch = 0;
+  let pending = 0;
+
+  [...books, ...kits].forEach(item => {
+    const diff = getInventoryDiff(item);
+    if (diff === null) pending++;
+    else if (diff === 0) matched++;
+    else mismatch++;
+  });
+
+  const matchedEl = document.getElementById('inventory-stat-matched');
+  const mismatchEl = document.getElementById('inventory-stat-mismatch');
+  const pendingEl = document.getElementById('inventory-stat-pending');
+  if (matchedEl) matchedEl.textContent = matched;
+  if (mismatchEl) mismatchEl.textContent = mismatch;
+  if (pendingEl) pendingEl.textContent = pending;
+}
+
+function renderInventory() {
+  const container = document.getElementById('inventory-list');
+  if (!container) return;
+
+  captureInventoryCounts();
+
+  if (books.length === 0 && kits.length === 0) {
+    container.innerHTML = '<p class="text-slate-500 text-sm text-center py-8">لا توجد كتب أو كتات للجرد</p>';
+    updateInventorySummary();
+    return;
+  }
+
+  const renderInventoryItem = (item, isKit) => {
+    const savedVal = inventoryCounts[item.id] ?? '';
+    const stockClass = isKit ? 'text-violet-600' : 'text-indigo-600';
+    const ringClass = isKit ? 'focus:ring-violet-400/50' : 'focus:ring-indigo-400/50';
+    const icon = isKit ? '📦' : '📖';
+    return `
+      <div class="glass rounded-xl p-3 md:p-4 border border-slate-100" data-inventory-row="${item.id}">
+        <p class="font-medium text-sm mb-3">${icon} ${escapeHtml(item.title)}</p>
+        <div class="grid grid-cols-3 gap-2 md:gap-4 items-end">
+          <div class="text-center bg-slate-50 rounded-xl px-2 py-2.5">
+            <p class="text-[10px] md:text-xs text-slate-400 mb-1">المسجل في النظام</p>
+            <p class="text-xl md:text-2xl font-bold ${stockClass}">${item.stock}</p>
+          </div>
+          <div>
+            <label class="block text-[10px] md:text-xs text-slate-400 mb-1 text-center">العدد قدامك</label>
+            <input type="number" min="0" inputmode="numeric"
+              data-inventory-qty="${item.id}"
+              value="${escapeHtml(savedVal)}"
+              placeholder="0"
+              class="w-full glass rounded-xl px-2 py-2.5 text-center text-lg font-semibold bg-white border border-slate-200 outline-none focus:ring-2 ${ringClass}" />
+          </div>
+          <div class="text-center bg-slate-50 rounded-xl px-2 py-2.5">
+            <p class="text-[10px] md:text-xs text-slate-400 mb-1">الفرق</p>
+            <div class="inventory-diff-display min-h-[2rem] flex items-center justify-center">${renderInventoryDiffBadge(item, isKit)}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  };
+
+  const rows = [];
+  groups.forEach(group => {
+    const gBooks = getBooksByGroup(group.id);
+    if (gBooks.length === 0) return;
+
+    const visibleBooks = (inventoryShowMismatchOnly
+      ? gBooks.filter(book => {
+        const diff = getInventoryDiff(book);
+        return diff !== null && diff !== 0;
+      })
+      : gBooks).filter(bookPassesFilter);
+
+    if (visibleBooks.length === 0) return;
+
+    rows.push(`
+      <div class="mb-4">
+        <h4 class="text-sm font-semibold text-indigo-600 mb-2 px-1">📦 ${escapeHtml(group.name)} — كتب</h4>
+        <div class="space-y-2">
+          ${visibleBooks.map(book => renderInventoryItem(book, false)).join('')}
+        </div>
+      </div>
+    `);
+  });
+
+  KIT_TYPES.forEach(type => {
+    const typeKits = getKitsByType(type);
+    if (typeKits.length === 0) return;
+
+    const visibleKits = (inventoryShowMismatchOnly
+      ? typeKits.filter(kit => {
+        const diff = getInventoryDiff(kit, true);
+        return diff !== null && diff !== 0;
+      })
+      : typeKits).filter(kitPassesFilter);
+
+    if (visibleKits.length === 0) return;
+
+    rows.push(`
+      <div class="mb-4">
+        <h4 class="text-sm font-semibold text-violet-600 mb-2 px-1">🔧 ${escapeHtml(type)} — كتات</h4>
+        <div class="space-y-2">
+          ${visibleKits.map(kit => renderInventoryItem(kit, true)).join('')}
+        </div>
+      </div>
+    `);
+  });
+
+  if (rows.length === 0 && inventoryShowMismatchOnly && !hasActiveFilters()) {
+    container.innerHTML = '<p class="text-emerald-600 text-sm text-center py-8">لا توجد فروقات — كل المدخل مطابق أو لم يُجرَ جرد بعد</p>';
+  } else if (rows.length === 0 && hasActiveFilters()) {
+    container.innerHTML = pageFilterEmptyMessage();
+  } else {
+    container.innerHTML = rows.join('');
+  }
+
+  updateInventorySummary();
+}
+
+function onInventoryInput(e) {
+  const input = e.target.closest('[data-inventory-qty]');
+  if (!input) return;
+
+  inventoryCounts[input.dataset.inventoryQty] = input.value;
+  const item = getBookById(input.dataset.inventoryQty) || getKitById(input.dataset.inventoryQty);
+  if (!item) return;
+
+  const row = input.closest('[data-inventory-row]');
+  const diffEl = row?.querySelector('.inventory-diff-display');
+  if (diffEl) diffEl.innerHTML = renderInventoryDiffBadge(item, !!getKitById(item.id));
+  updateInventorySummary();
+}
+
+async function applyInventoryCounts() {
+  const updates = [];
+  books.forEach(book => {
+    const raw = inventoryCounts[book.id];
+    if (raw === undefined || raw === '') return;
+    const physical = parseInt(raw, 10);
+    if (isNaN(physical) || physical < 0) return;
+    if (physical !== book.stock) {
+      updates.push({ item: book, physical, label: 'كتاب' });
+    }
+  });
+  kits.forEach(kit => {
+    const raw = inventoryCounts[kit.id];
+    if (raw === undefined || raw === '') return;
+    const physical = parseInt(raw, 10);
+    if (isNaN(physical) || physical < 0) return;
+    if (physical !== kit.stock) {
+      updates.push({ item: kit, physical, label: 'كت' });
+    }
+  });
+
+  if (updates.length === 0) {
+    showToast('لا توجد تغييرات — اكتب الأعداد أو كل شيء مطابق', 'error');
+    return;
+  }
+
+  const list = updates.slice(0, 3).map(u => `${u.label} ${u.item.title}: ${u.item.stock} ← ${u.physical}`).join('\n');
+  const more = updates.length > 3 ? `\n... و${updates.length - 3} عنصر آخر` : '';
+  if (!confirm(`تحديث مخزون ${updates.length} عنصر؟\n\n${list}${more}`)) return;
+
+  updates.forEach(({ item, physical }) => {
+    item.stock = physical;
+  });
+
+  await saveAllData();
+  inventoryCounts = {};
+  renderAll();
+  showToast(`تم تحديث مخزون ${updates.length} عنصر حسب الجرد`);
+}
+
+function clearInventoryCounts() {
+  inventoryCounts = {};
+  renderInventory();
+  showToast('تم مسح أرقام الجرد');
+}
+
 // ─── Render: Branches ───
 function renderBranches() {
   const container = document.getElementById('branches-list');
@@ -1028,17 +1841,33 @@ function renderBranches() {
     container.innerHTML = '<p class="text-slate-500 text-sm">لا توجد فروع. أضف فرعاً جديداً أعلاه.</p>';
     return;
   }
-  container.innerHTML = branches.map(b => `
-    <span class="inline-flex items-center gap-2 glass rounded-full px-4 py-2 text-sm">
-      🏢 ${escapeHtml(b.name)}
-      <button data-delete-branch="${b.id}" class="btn-delete-branch text-rose-600 hover:text-rose-700 text-xs ml-1" title="حذف">✕</button>
-    </span>
-  `).join('');
+  const visible = branches.filter(branchPassesFilter);
+  if (visible.length === 0) {
+    container.innerHTML = pageFilterEmptyMessage();
+    return;
+  }
+  container.innerHTML = visible.map(b => {
+    const stats = getBranchDeliveryStats(b.id);
+    return `
+      <div class="inline-flex items-center gap-1 glass rounded-full pl-3 pr-1 py-1 text-sm border border-transparent hover:border-indigo-200 hover:bg-indigo-50/50 transition">
+        <button type="button" data-view-branch="${b.id}" class="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-full hover:text-indigo-700 transition text-right" title="عرض تفاصيل الفرع">
+          <span>🏢</span>
+          <span class="font-medium">${escapeHtml(b.name)}</span>
+          ${stats.orderCount > 0 ? `<span class="text-[10px] text-slate-400">(${stats.orderCount} طلب)</span>` : ''}
+        </button>
+        <button type="button" data-delete-branch="${b.id}" class="btn-delete-branch text-rose-600 hover:text-rose-700 text-xs w-7 h-7 rounded-full hover:bg-rose-50 transition shrink-0" title="حذف">✕</button>
+      </div>
+    `;
+  }).join('');
 }
 
 async function deleteBranch(id) {
   if (!confirm('هل أنت متأكد من حذف هذا الفرع؟')) return;
   branches = branches.filter(b => b.id !== id);
+  if (viewingBranchId === id) {
+    viewingBranchId = null;
+    switchSection('branches');
+  }
   await saveAllData();
   renderAll();
   showToast('تم حذف الفرع');
@@ -1046,7 +1875,7 @@ async function deleteBranch(id) {
 
 // ─── Render: Transaction Form ───
 function captureTxFormState() {
-  const state = { groups: {}, books: {} };
+  const state = { groups: {}, books: {}, kitTypes: {}, kits: {} };
   document.querySelectorAll('#tx-groups-books-panel input[data-tx-group]').forEach(cb => {
     state.groups[cb.dataset.txGroup] = cb.checked;
   });
@@ -1054,6 +1883,14 @@ function captureTxFormState() {
     const id = cb.dataset.txBook;
     const qtyEl = document.querySelector(`input[data-tx-qty="${id}"]`);
     state.books[id] = { checked: cb.checked, qty: qtyEl?.value || '1' };
+  });
+  document.querySelectorAll('#tx-kits-panel input[data-tx-kit-type]').forEach(cb => {
+    state.kitTypes[cb.dataset.txKitType] = cb.checked;
+  });
+  document.querySelectorAll('#tx-kits-panel input[data-tx-kit]').forEach(cb => {
+    const id = cb.dataset.txKit;
+    const qtyEl = document.querySelector(`input[data-tx-kit-qty="${id}"]`);
+    state.kits[id] = { checked: cb.checked, qty: qtyEl?.value || '1' };
   });
   return state;
 }
@@ -1065,7 +1902,15 @@ function getSelectedTxItems() {
     const qtyEl = document.querySelector(`input[data-tx-qty="${bookId}"]`);
     const quantity = parseInt(qtyEl?.value, 10);
     if (!isNaN(quantity) && quantity > 0) {
-      items.push({ bookId, quantity });
+      items.push({ itemType: 'book', id: bookId, quantity });
+    }
+  });
+  document.querySelectorAll('#tx-kits-panel input[data-tx-kit]:checked').forEach(cb => {
+    const kitId = cb.dataset.txKit;
+    const qtyEl = document.querySelector(`input[data-tx-kit-qty="${kitId}"]`);
+    const quantity = parseInt(qtyEl?.value, 10);
+    if (!isNaN(quantity) && quantity > 0) {
+      items.push({ itemType: 'kit', id: kitId, quantity });
     }
   });
   return items;
@@ -1084,7 +1929,8 @@ function renderTransactionGroupsBooks(preserveState = null) {
   }
 
   panel.innerHTML = groups.map(g => {
-    const gBooks = getBooksByGroup(g.id);
+    const gBooks = getVisibleBooksForFilter(getBooksByGroup(g.id));
+    if (hasActiveFilters() && gBooks.length === 0) return '';
     const groupChecked = state.groups[g.id] ? 'checked' : '';
     const booksHtml = gBooks.length === 0
       ? '<p class="text-xs text-slate-400 mr-8 py-2">لا توجد كتب في هذه المجموعة</p>'
@@ -1120,7 +1966,56 @@ function renderTransactionGroupsBooks(preserveState = null) {
         <div class="px-2 pb-2 bg-white/50">${booksHtml}</div>
       </div>
     `;
-  }).join('');
+  }).filter(Boolean).join('') || (hasActiveFilters() ? pageFilterEmptyMessage() : '');
+
+  updateStockHint();
+}
+
+function renderTransactionKits(preserveState = null) {
+  const panel = document.getElementById('tx-kits-panel');
+  if (!panel) return;
+
+  const state = preserveState || captureTxFormState();
+
+  panel.innerHTML = KIT_TYPES.map(type => {
+    const typeKits = getVisibleKitsForFilter(getKitsByType(type));
+    if (hasActiveFilters() && typeKits.length === 0) return '';
+    const typeChecked = state.kitTypes[type] ? 'checked' : '';
+    const kitsHtml = typeKits.length === 0
+      ? '<p class="text-xs text-slate-400 mr-8 py-2">لا توجد كتات من هذا النوع</p>'
+      : typeKits.map(k => {
+          const kitState = state.kits[k.id] || {};
+          const checked = kitState.checked ? 'checked' : '';
+          const qty = kitState.qty ?? '1';
+          const qtyDisabled = kitState.checked ? '' : 'disabled';
+          return `
+            <div class="flex items-center gap-2 mr-6 sm:mr-8 py-2 border-t border-slate-100 first:border-0">
+              <input type="checkbox" data-tx-kit="${k.id}" data-tx-kit-type="${type}" ${checked}
+                class="accent-violet-500 w-5 h-5 shrink-0" />
+              <div class="min-w-0 flex-1">
+                <p class="text-sm font-medium truncate">${escapeHtml(k.title)}</p>
+                <p class="text-xs text-slate-400">مخزون: <span class="text-violet-600 font-semibold">${k.stock}</span></p>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <label class="text-xs text-slate-500">العدد</label>
+                <input type="number" data-tx-kit-qty="${k.id}" min="1" value="${qty}" ${qtyDisabled}
+                  class="w-16 sm:w-20 glass rounded-lg px-2 py-2 text-sm text-center bg-white border border-slate-200 outline-none focus:ring-2 focus:ring-violet-400/50 disabled:opacity-40 disabled:bg-slate-50" />
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    return `
+      <div class="rounded-xl border border-slate-200 overflow-hidden" data-tx-kit-type-block="${type}">
+        <label class="flex items-center gap-3 cursor-pointer bg-violet-50/60 px-3 py-3 hover:bg-violet-50 transition touch-btn">
+          <input type="checkbox" data-tx-kit-type="${type}" ${typeChecked} class="accent-violet-600 w-5 h-5 shrink-0" />
+          <span class="font-semibold text-sm text-violet-700">🔧 ${escapeHtml(type)}</span>
+          <span class="text-xs text-slate-400 mr-auto">(${typeKits.length} كت)</span>
+        </label>
+        <div class="px-2 pb-2 bg-white/50">${kitsHtml}</div>
+      </div>
+    `;
+  }).filter(Boolean).join('') || (hasActiveFilters() ? pageFilterEmptyMessage() : '');
 
   updateStockHint();
 }
@@ -1131,6 +2026,7 @@ function renderTransactionDropdowns() {
   const prevState = captureTxFormState();
 
   renderTransactionGroupsBooks(prevState);
+  renderTransactionKits(prevState);
 
   if (!branchSelect) return;
   branchSelect.innerHTML = '<option value="">-- اختر الفرع --</option>' +
@@ -1170,9 +2066,55 @@ function onTxPanelChange(e) {
     return;
   }
 
-  if (e.target.matches('input[data-tx-qty]')) {
+  if (e.target.matches('input[data-tx-qty]') || e.target.matches('input[data-tx-kit-qty]')) {
     updateStockHint();
   }
+}
+
+function onTxKitsPanelChange(e) {
+  const kitCb = e.target.closest('input[data-tx-kit]');
+  if (kitCb) {
+    const kitId = kitCb.dataset.txKit;
+    const kitType = kitCb.dataset.txKitType;
+    const qtyInput = document.querySelector(`input[data-tx-kit-qty="${kitId}"]`);
+    if (qtyInput) {
+      qtyInput.disabled = !kitCb.checked;
+      if (kitCb.checked && (!qtyInput.value || parseInt(qtyInput.value, 10) < 1)) qtyInput.value = '1';
+    }
+    syncKitTypeCheckbox(kitType);
+    updateStockHint();
+    return;
+  }
+
+  const typeCb = e.target.closest('input[data-tx-kit-type]');
+  if (typeCb && !typeCb.dataset.txKit) {
+    const kitType = typeCb.dataset.txKitType;
+    const checked = typeCb.checked;
+    document.querySelectorAll(`input[data-tx-kit][data-tx-kit-type="${kitType}"]`).forEach(kitCb => {
+      kitCb.checked = checked;
+      const qtyInput = document.querySelector(`input[data-tx-kit-qty="${kitCb.dataset.txKit}"]`);
+      if (qtyInput) {
+        qtyInput.disabled = !checked;
+        if (checked && (!qtyInput.value || parseInt(qtyInput.value, 10) < 1)) qtyInput.value = '1';
+      }
+    });
+    updateStockHint();
+    return;
+  }
+
+  if (e.target.matches('input[data-tx-kit-qty]')) {
+    updateStockHint();
+  }
+}
+
+function syncKitTypeCheckbox(kitType) {
+  const kitCbs = document.querySelectorAll(`input[data-tx-kit][data-tx-kit-type="${kitType}"]`);
+  const typeCb = document.querySelector(`input[data-tx-kit-type="${kitType}"]:not([data-tx-kit])`);
+  if (!typeCb || !kitCbs.length) return;
+  const allChecked = [...kitCbs].every(cb => cb.checked);
+  const someChecked = [...kitCbs].some(cb => cb.checked);
+  typeCb.checked = allChecked;
+  typeCb.indeterminate = someChecked && !allChecked;
 }
 
 function syncGroupCheckbox(groupId) {
@@ -1186,21 +2128,33 @@ function syncGroupCheckbox(groupId) {
 }
 
 function toggleSelectAllTx() {
-  const panel = document.getElementById('tx-groups-books-panel');
+  const booksPanel = document.getElementById('tx-groups-books-panel');
+  const kitsPanel = document.getElementById('tx-kits-panel');
   const btn = document.getElementById('tx-expand-all');
-  if (!panel) return;
+  if (!booksPanel && !kitsPanel) return;
 
-  const allGroupCbs = panel.querySelectorAll('input[data-tx-group]');
-  const allBookCbs = panel.querySelectorAll('input[data-tx-book]');
-  const allSelected = [...allBookCbs].every(cb => cb.checked);
+  const allBookCbs = booksPanel?.querySelectorAll('input[data-tx-book]') || [];
+  const allKitCbs = kitsPanel?.querySelectorAll('input[data-tx-kit]') || [];
+  const allSelected = [...allBookCbs, ...allKitCbs].every(cb => cb.checked);
+  const select = !allSelected;
 
-  allGroupCbs.forEach(cb => { cb.checked = !allSelected; cb.indeterminate = false; });
+  booksPanel?.querySelectorAll('input[data-tx-group]').forEach(cb => { cb.checked = select; cb.indeterminate = false; });
   allBookCbs.forEach(cb => {
-    cb.checked = !allSelected;
+    cb.checked = select;
     const qtyInput = document.querySelector(`input[data-tx-qty="${cb.dataset.txBook}"]`);
     if (qtyInput) {
-      qtyInput.disabled = allSelected;
-      if (!allSelected) qtyInput.value = qtyInput.value || '1';
+      qtyInput.disabled = !select;
+      if (select) qtyInput.value = qtyInput.value || '1';
+    }
+  });
+
+  kitsPanel?.querySelectorAll('input[data-tx-kit-type]:not([data-tx-kit])').forEach(cb => { cb.checked = select; cb.indeterminate = false; });
+  allKitCbs.forEach(cb => {
+    cb.checked = select;
+    const qtyInput = document.querySelector(`input[data-tx-kit-qty="${cb.dataset.txKit}"]`);
+    if (qtyInput) {
+      qtyInput.disabled = !select;
+      if (select) qtyInput.value = qtyInput.value || '1';
     }
   });
 
@@ -1224,28 +2178,250 @@ function updateStockHint() {
   let totalQty = 0;
   const insufficient = [];
 
-  items.forEach(({ bookId, quantity }) => {
-    const book = getBookById(bookId);
-    if (!book) return;
-    selectedGroups.add(book.groupId);
+  items.forEach(({ itemType, id, quantity }) => {
+    const item = itemType === 'kit' ? getKitById(id) : getBookById(id);
+    if (!item) return;
+    if (itemType === 'kit') selectedGroups.add(item.kitType);
+    else selectedGroups.add(item.groupId);
     totalQty += quantity;
-    if (type === 'OUT' && quantity > book.stock) insufficient.push(book.title);
+    if (type === 'OUT' && quantity > item.stock) insufficient.push(item.title);
   });
 
   countEl?.classList.remove('hidden');
-  countEl.textContent = `${items.length} كتاب من ${selectedGroups.size} مجموعة — إجمالي العدد: ${totalQty}`;
+  countEl.textContent = `${items.length} عنصر — إجمالي العدد: ${totalQty}`;
 
   hint?.classList.remove('hidden');
   if (type === 'OUT' && insufficient.length > 0) {
     hint.textContent = `مخزون غير كافٍ: ${insufficient.slice(0, 3).join('، ')}${insufficient.length > 3 ? '...' : ''}`;
     hint.className = 'text-xs text-rose-600 mt-1 font-medium';
   } else if (type === 'OUT') {
-    hint.textContent = 'سيُخصم العدد المحدد من مخزون كل كتاب';
+    hint.textContent = 'سيُخصم العدد المحدد من مخزون كل عنصر';
     hint.className = 'text-xs text-amber-600 mt-1';
   } else {
-    hint.textContent = 'سيُضاف العدد المحدد لمخزون كل كتاب';
+    hint.textContent = 'سيُضاف العدد المحدد لمخزون كل عنصر';
     hint.className = 'text-xs text-slate-400 mt-1';
   }
+}
+
+// ─── Transaction Edit ───
+function getTransactionById(id) {
+  return transactions.find(t => t.id === id);
+}
+
+function getProjectedStockAfterUndo(tx) {
+  const item = getTxItemType(tx) === 'kit' ? getKitById(tx.kitId) : getBookById(tx.bookId);
+  if (!item) return 0;
+  return tx.type === 'IN' ? item.stock - tx.quantity : item.stock + tx.quantity;
+}
+
+function undoTransactionEffect(tx) {
+  const item = getTxItemType(tx) === 'kit' ? getKitById(tx.kitId) : getBookById(tx.bookId);
+  if (!item) return;
+  if (tx.type === 'IN') item.stock -= tx.quantity;
+  else item.stock += tx.quantity;
+}
+
+function applyTransactionEffect(itemType, itemId, type, quantity) {
+  const item = itemType === 'kit' ? getKitById(itemId) : getBookById(itemId);
+  if (!item) return;
+  if (type === 'IN') item.stock += quantity;
+  else item.stock -= quantity;
+}
+
+function populateEditTxItemSelect(tx) {
+  const select = document.getElementById('edit-tx-book');
+  if (!select) return;
+
+  const txType = getTxItemType(tx);
+  const selectedValue = txType === 'kit' ? `kit:${tx.kitId}` : `book:${tx.bookId}`;
+
+  let html = '<option value="">-- اختر العنصر --</option>';
+  groups.forEach(g => {
+    const gBooks = getBooksByGroup(g.id);
+    if (gBooks.length) {
+      html += `<optgroup label="📖 ${escapeHtml(g.name)}">`;
+      gBooks.forEach(b => {
+        html += `<option value="book:${b.id}"${selectedValue === `book:${b.id}` ? ' selected' : ''}>${escapeHtml(b.title)}</option>`;
+      });
+      html += '</optgroup>';
+    }
+  });
+  KIT_TYPES.forEach(type => {
+    const typeKits = getKitsByType(type);
+    if (typeKits.length) {
+      html += `<optgroup label="📦 ${type} — كتات">`;
+      typeKits.forEach(k => {
+        html += `<option value="kit:${k.id}"${selectedValue === `kit:${k.id}` ? ' selected' : ''}>${escapeHtml(k.title)}</option>`;
+      });
+      html += '</optgroup>';
+    }
+  });
+  select.innerHTML = html;
+}
+
+function parseEditTxItemValue(value) {
+  if (!value) return null;
+  const [itemType, id] = value.split(':');
+  if ((itemType !== 'book' && itemType !== 'kit') || !id) return null;
+  return { itemType, id };
+}
+
+function populateEditTxBranchSelect(selectedBranchId) {
+  const select = document.getElementById('edit-tx-branch');
+  if (!select) return;
+
+  select.innerHTML = '<option value="">-- اختر الفرع --</option>' +
+    branches.map(b => `<option value="${b.id}"${b.id === selectedBranchId ? ' selected' : ''}>${escapeHtml(b.name)}</option>`).join('');
+}
+
+function updateEditTxStockHint() {
+  const hint = document.getElementById('edit-tx-stock-hint');
+  if (!hint || !editingTxId) return;
+
+  const tx = getTransactionById(editingTxId);
+  if (!tx) return;
+
+  const parsed = parseEditTxItemValue(document.getElementById('edit-tx-book')?.value);
+  const type = document.querySelector('input[name="edit-tx-type"]:checked')?.value;
+  const quantity = parseInt(document.getElementById('edit-tx-quantity')?.value, 10);
+
+  if (!parsed || !type) {
+    hint.classList.add('hidden');
+    return;
+  }
+
+  const item = parsed.itemType === 'kit' ? getKitById(parsed.id) : getBookById(parsed.id);
+  let available = item?.stock ?? 0;
+  if (item && getTxItemType(tx) === parsed.itemType) {
+    const sameItem = parsed.itemType === 'kit' ? tx.kitId === parsed.id : tx.bookId === parsed.id;
+    if (sameItem) available = getProjectedStockAfterUndo(tx);
+  }
+
+  hint.classList.remove('hidden');
+  if (type === 'OUT') {
+    const qty = !isNaN(quantity) && quantity > 0 ? quantity : 0;
+    if (qty > available) {
+      hint.textContent = `تنبيه: المخزون المتاح بعد التعديل ${available} — العدد المطلوب ${qty}`;
+      hint.className = 'text-xs text-rose-600 mt-1 font-medium';
+    } else {
+      hint.textContent = `المخزون المتاح بعد التعديل: ${available}`;
+      hint.className = 'text-xs text-amber-600 mt-1';
+    }
+  } else {
+    hint.textContent = `المخزون الحالي: ${available} — سيُضاف العدد عند الحفظ`;
+    hint.className = 'text-xs text-slate-400 mt-1';
+  }
+}
+
+function openTxEdit(id) {
+  const tx = getTransactionById(id);
+  if (!tx) return;
+
+  editingTxId = id;
+  switchSection('history');
+
+  document.getElementById('edit-tx-id').value = tx.id;
+  populateEditTxItemSelect(tx);
+  populateEditTxBranchSelect(tx.branchId);
+  document.getElementById('edit-tx-quantity').value = tx.quantity;
+  document.getElementById('edit-tx-person').value = tx.handledBy;
+  document.getElementById('edit-tx-notes').value = tx.notes || '';
+
+  const typeRadio = document.querySelector(`input[name="edit-tx-type"][value="${tx.type}"]`);
+  if (typeRadio) typeRadio.checked = true;
+
+  const panel = document.getElementById('tx-edit-panel');
+  panel?.classList.remove('hidden');
+  panel?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  updateEditTxStockHint();
+  renderHistory();
+}
+
+function closeTxEdit() {
+  editingTxId = null;
+  document.getElementById('tx-edit-panel')?.classList.add('hidden');
+  document.getElementById('form-edit-tx')?.reset();
+  renderHistory();
+}
+
+async function saveTxEdit(id, itemValue, branchId, type, quantity, handledBy, notes) {
+  const tx = getTransactionById(id);
+  if (!tx) return false;
+
+  const parsed = parseEditTxItemValue(itemValue);
+  if (!parsed) { showToast('يرجى اختيار الكتاب أو الكت', 'error'); return false; }
+  if (!branchId) { showToast('يرجى اختيار الفرع', 'error'); return false; }
+  if (!handledBy) { showToast('يرجى إدخال اسم الشخص', 'error'); return false; }
+  if (isNaN(quantity) || quantity <= 0) { showToast('العدد يجب أن يكون أكبر من صفر', 'error'); return false; }
+
+  const item = parsed.itemType === 'kit' ? getKitById(parsed.id) : getBookById(parsed.id);
+  const branch = branches.find(b => b.id === branchId);
+  if (!item || !branch) { showToast('بيانات غير صالحة', 'error'); return false; }
+
+  let availableStock = item.stock;
+  if (getTxItemType(tx) === parsed.itemType) {
+    const sameItem = parsed.itemType === 'kit' ? tx.kitId === parsed.id : tx.bookId === parsed.id;
+    if (sameItem) availableStock = getProjectedStockAfterUndo(tx);
+  }
+
+  if (type === 'OUT' && quantity > availableStock) {
+    showToast(`لا يمكن التسليم! المخزون المتاح ${availableStock} والمطلوب ${quantity}`, 'error');
+    return false;
+  }
+
+  undoTransactionEffect(tx);
+
+  tx.itemType = parsed.itemType;
+  if (parsed.itemType === 'kit') {
+    tx.kitId = item.id;
+    tx.kitTitle = item.title;
+    tx.kitType = item.kitType;
+    tx.bookId = null;
+    tx.bookTitle = '';
+    tx.groupId = null;
+    tx.groupName = '';
+  } else {
+    const group = getGroupById(item.groupId);
+    tx.bookId = item.id;
+    tx.bookTitle = item.title;
+    tx.kitId = null;
+    tx.kitTitle = '';
+    tx.kitType = '';
+    tx.groupId = group?.id || item.groupId;
+    tx.groupName = group?.name || getGroupName(item.groupId);
+  }
+  tx.branchId = branch.id;
+  tx.branch = branch.name;
+  tx.type = type;
+  tx.quantity = quantity;
+  tx.handledBy = handledBy;
+  tx.notes = notes || '';
+
+  applyTransactionEffect(parsed.itemType, parsed.id, type, quantity);
+
+  await saveAllData();
+  return true;
+}
+
+async function deleteTx(id) {
+  const tx = getTransactionById(id);
+  if (!tx) return;
+
+  const typeLabel = tx.type === 'IN' ? 'استلام' : 'تسليم';
+  const itemTitle = getTxItemTitle(tx);
+  const stockNote = tx.type === 'IN'
+    ? `سيُخصم ${tx.quantity} من مخزون «${itemTitle}»`
+    : `سيُرجع ${tx.quantity} لمخزون «${itemTitle}»`;
+
+  if (!confirm(`حذف عملية ${typeLabel}؟\n${itemTitle} · ${tx.quantity} نسخة\n\n${stockNote}`)) return;
+
+  if (editingTxId === id) closeTxEdit();
+
+  undoTransactionEffect(tx);
+  transactions = transactions.filter(t => t.id !== id);
+  await saveAllData();
+  renderAll();
+  showToast('تم حذف العملية — المخزون رجع لأصله');
 }
 
 // ─── Render: History ───
@@ -1271,23 +2447,50 @@ function renderHistory() {
 
   empty?.classList.add('hidden');
   emptyMobile?.classList.add('hidden');
-  const sorted = [...transactions].reverse();
+  const sorted = [...transactions].reverse().filter(txPassesFilter);
+
+  if (sorted.length === 0) {
+    if (tbody) tbody.innerHTML = '';
+    if (cards) cards.innerHTML = hasActiveFilters() ? pageFilterEmptyMessage() : '';
+    const noResultsMsg = hasActiveFilters()
+      ? 'لا توجد نتائج للفلتر المحدد'
+      : 'لا توجد عمليات مسجلة بعد';
+    if (empty) {
+      empty.textContent = noResultsMsg;
+      empty.classList.remove('hidden');
+    }
+    if (emptyMobile) {
+      emptyMobile.textContent = noResultsMsg;
+      emptyMobile.classList.remove('hidden');
+    }
+    return;
+  }
 
   if (tbody) {
     tbody.innerHTML = sorted.map((tx, i) => {
       const isIn = tx.type === 'IN';
       const badge = getTxBadge(isIn);
+      const isEditing = tx.id === editingTxId;
       return `
-        <tr class="border-b border-slate-100 hover:bg-slate-50 transition">
+        <tr class="border-b border-slate-100 hover:bg-slate-50 transition ${isEditing ? 'bg-indigo-50/60' : ''}">
           <td class="px-3 py-3 text-slate-400">${sorted.length - i}</td>
           <td class="px-3 py-3 whitespace-nowrap">${formatDate(tx.date)}</td>
-          <td class="px-3 py-3 text-indigo-600">${escapeHtml(tx.groupName || getGroupName(tx.groupId))}</td>
-          <td class="px-3 py-3">${escapeHtml(tx.bookTitle)}</td>
+          <td class="px-3 py-3 text-indigo-600">${escapeHtml(getTxCategoryLabel(tx))}</td>
+          <td class="px-3 py-3">
+            <span class="text-[10px] text-slate-400">${getTxItemType(tx) === 'kit' ? 'كت' : 'كتاب'}</span>
+            ${escapeHtml(getTxItemTitle(tx))}
+          </td>
           <td class="px-3 py-3">${escapeHtml(tx.branch)}</td>
           <td class="px-3 py-3">${escapeHtml(tx.handledBy)}</td>
           <td class="px-3 py-3">${badge}</td>
           <td class="px-3 py-3 font-semibold">${tx.quantity}</td>
           <td class="px-3 py-3 text-slate-400 max-w-[150px] truncate" title="${escapeHtml(tx.notes || '')}">${escapeHtml(tx.notes || '—')}</td>
+          <td class="px-3 py-3">
+            <div class="flex gap-1">
+              <button type="button" data-edit-tx="${tx.id}" class="text-indigo-600 hover:text-indigo-800 text-xs font-medium px-2 py-1 rounded-lg hover:bg-indigo-50 transition">✏️ تعديل</button>
+              <button type="button" data-delete-tx="${tx.id}" class="text-rose-600 hover:text-rose-800 text-xs font-medium px-2 py-1 rounded-lg hover:bg-rose-50 transition">🗑️ حذف</button>
+            </div>
+          </td>
         </tr>
       `;
     }).join('');
@@ -1296,13 +2499,14 @@ function renderHistory() {
   if (cards) {
     cards.innerHTML = sorted.map((tx, i) => {
       const isIn = tx.type === 'IN';
+      const isEditing = tx.id === editingTxId;
       return `
-        <div class="history-card glass rounded-2xl p-4 transition">
+        <div class="history-card glass rounded-2xl p-4 transition ${isEditing ? 'ring-2 ring-indigo-400 bg-indigo-50/50' : ''}">
           <div class="flex justify-between items-start gap-2 mb-3">
             <div>
               <p class="text-xs text-slate-400">#${sorted.length - i} · ${formatDate(tx.date)}</p>
-              <p class="font-semibold text-sm mt-1">${escapeHtml(tx.bookTitle)}</p>
-              <p class="text-xs text-indigo-600 mt-0.5">📦 ${escapeHtml(tx.groupName || getGroupName(tx.groupId))}</p>
+              <p class="font-semibold text-sm mt-1">${escapeHtml(getTxItemTitle(tx))}</p>
+              <p class="text-xs text-indigo-600 mt-0.5">${getTxItemType(tx) === 'kit' ? '🔧' : '📦'} ${escapeHtml(getTxCategoryLabel(tx))} · ${getTxItemType(tx) === 'kit' ? 'كت' : 'كتاب'}</p>
             </div>
             ${getTxBadge(isIn)}
           </div>
@@ -1326,6 +2530,10 @@ function renderHistory() {
               </div>
             ` : ''}
           </div>
+          <div class="mt-3 flex gap-2">
+            <button type="button" data-edit-tx="${tx.id}" class="flex-1 text-center text-indigo-600 hover:text-indigo-800 text-sm font-medium py-2.5 rounded-xl border border-indigo-200 hover:bg-indigo-50 transition">✏️ تعديل</button>
+            <button type="button" data-delete-tx="${tx.id}" class="flex-1 text-center text-rose-600 hover:text-rose-800 text-sm font-medium py-2.5 rounded-xl border border-rose-200 hover:bg-rose-50 transition">🗑️ حذف</button>
+          </div>
         </div>
       `;
     }).join('');
@@ -1336,9 +2544,13 @@ function renderAll() {
   renderDashboard();
   renderGroups();
   renderBooks();
+  renderKits();
   renderBranches();
+  if (viewingBranchId) renderBranchDetail();
+  renderInventory();
   renderTransactionDropdowns();
   renderHistory();
+  renderPageFilterBar();
 }
 
 // ─── Event Listeners ───
@@ -1353,8 +2565,7 @@ function bindDataButtons(linkBtn, exportBtn, importBtn) {
     exportJsonData();
   });
   importBtn?.addEventListener('click', () => {
-    closeMobileMenu();
-    document.getElementById('input-import-json').click();
+    triggerFileImport('input-import-json');
   });
 }
 
@@ -1443,9 +2654,16 @@ function initEventListeners() {
   });
 
   document.getElementById('branches-list').addEventListener('click', e => {
-    const btn = e.target.closest('[data-delete-branch]');
-    if (btn) deleteBranch(btn.dataset.deleteBranch);
+    const viewBtn = e.target.closest('[data-view-branch]');
+    if (viewBtn) {
+      openBranchDetail(viewBtn.dataset.viewBranch);
+      return;
+    }
+    const deleteBtn = e.target.closest('[data-delete-branch]');
+    if (deleteBtn) deleteBranch(deleteBtn.dataset.deleteBranch);
   });
+
+  document.getElementById('btn-back-branches')?.addEventListener('click', closeBranchDetail);
 
   document.getElementById('form-add-group').addEventListener('submit', async e => {
     e.preventDefault();
@@ -1551,6 +2769,57 @@ function initEventListeners() {
     showToast('تم إضافة الكتاب بنجاح');
   });
 
+  document.getElementById('kits-list')?.addEventListener('click', e => {
+    const editBtn = e.target.closest('[data-edit-kit]');
+    if (editBtn) {
+      openKitEdit(editBtn.dataset.editKit);
+      return;
+    }
+    const deleteBtn = e.target.closest('[data-delete-kit]');
+    if (deleteBtn) deleteKit(deleteBtn.dataset.deleteKit);
+  });
+
+  document.getElementById('btn-cancel-edit-kit')?.addEventListener('click', closeKitEdit);
+
+  document.getElementById('form-edit-kit')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const id = document.getElementById('edit-kit-id').value;
+    const kitType = document.getElementById('edit-kit-type').value;
+    const title = document.getElementById('edit-kit-title').value.trim();
+    const stock = parseInt(document.getElementById('edit-kit-stock').value, 10);
+
+    const saved = await saveKitEdit(id, kitType, title, stock);
+    if (!saved) return;
+
+    closeKitEdit();
+    renderAll();
+    showToast('تم حفظ تعديلات الكت');
+  });
+
+  document.getElementById('form-add-kit')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const kitType = document.getElementById('kit-type').value;
+    const title = document.getElementById('kit-title').value.trim();
+    const stock = parseInt(document.getElementById('kit-stock').value, 10);
+
+    const type = normalizeKitType(kitType);
+    if (!KIT_TYPES.includes(type)) { showToast('يرجى اختيار النوع (Arduino أو IOT)', 'error'); return; }
+    if (!title) { showToast('يرجى إدخال اسم الكت', 'error'); return; }
+    if (isNaN(stock) || stock < 0) { showToast('المخزون يجب أن يكون رقماً موجباً أو صفر', 'error'); return; }
+
+    if (isKitDuplicateInType(type, title)) {
+      showToast('هذا الكت موجود في هذا النوع مسبقاً', 'error');
+      return;
+    }
+
+    kits.push({ id: generateId(), title, stock, kitType: type });
+    await saveAllData();
+    e.target.reset();
+    document.getElementById('kit-stock').value = '0';
+    renderAll();
+    showToast('تم إضافة الكت بنجاح');
+  });
+
   document.getElementById('form-add-branch').addEventListener('submit', async e => {
     e.preventDefault();
     const name = document.getElementById('branch-name').value.trim();
@@ -1576,11 +2845,12 @@ function initEventListeners() {
     const notes = document.getElementById('tx-notes').value.trim();
 
     if (items.length === 0) {
-      const anyChecked = document.querySelector('#tx-groups-books-panel input[data-tx-book]:checked');
-      if (anyChecked) {
-        showToast('حدد عدداً صحيحاً (أكبر من صفر) لكل كتاب محدد', 'error');
+      const anyBookChecked = document.querySelector('#tx-groups-books-panel input[data-tx-book]:checked');
+      const anyKitChecked = document.querySelector('#tx-kits-panel input[data-tx-kit]:checked');
+      if (anyBookChecked || anyKitChecked) {
+        showToast('حدد عدداً صحيحاً (أكبر من صفر) لكل عنصر محدد', 'error');
       } else {
-        showToast('اختر كتاباً واحداً على الأقل وحدد العدد', 'error');
+        showToast('اختر كتاباً أو كتاً واحداً على الأقل وحدد العدد', 'error');
       }
       return;
     }
@@ -1590,11 +2860,12 @@ function initEventListeners() {
     const branch = branches.find(b => b.id === branchId);
     if (!branch) { showToast('بيانات غير صالحة', 'error'); return; }
 
-    for (const { bookId, quantity } of items) {
-      const book = getBookById(bookId);
-      if (!book) { showToast('بيانات غير صالحة', 'error'); return; }
-      if (type === 'OUT' && quantity > book.stock) {
-        showToast(`لا يمكن التسليم! "${book.title}": المخزون ${book.stock} والمطلوب ${quantity}`, 'error');
+    for (const { itemType, id, quantity } of items) {
+      const item = itemType === 'kit' ? getKitById(id) : getBookById(id);
+      if (!item) { showToast('بيانات غير صالحة', 'error'); return; }
+      if (type === 'OUT' && quantity > item.stock) {
+        const label = itemType === 'kit' ? 'كت' : 'كتاب';
+        showToast(`لا يمكن التسليم! "${item.title}" (${label}): المخزون ${item.stock} والمطلوب ${quantity}`, 'error');
         return;
       }
     }
@@ -1602,27 +2873,52 @@ function initEventListeners() {
     const txDate = new Date().toISOString();
     let totalQty = 0;
 
-    for (const { bookId, quantity } of items) {
-      const book = getBookById(bookId);
-      const group = getGroupById(book.groupId);
-      if (type === 'IN') book.stock += quantity;
-      else book.stock -= quantity;
+    for (const { itemType, id, quantity } of items) {
+      const item = itemType === 'kit' ? getKitById(id) : getBookById(id);
+      if (type === 'IN') item.stock += quantity;
+      else item.stock -= quantity;
       totalQty += quantity;
 
-      transactions.push({
-        id: generateId(),
-        date: txDate,
-        groupId: group?.id || book.groupId,
-        groupName: group?.name || getGroupName(book.groupId),
-        bookId: book.id,
-        bookTitle: book.title,
-        branchId: branch.id,
-        branch: branch.name,
-        handledBy,
-        type,
-        quantity,
-        notes: notes || '',
-      });
+      if (itemType === 'kit') {
+        transactions.push({
+          id: generateId(),
+          date: txDate,
+          itemType: 'kit',
+          kitId: item.id,
+          kitTitle: item.title,
+          kitType: item.kitType,
+          bookId: null,
+          bookTitle: '',
+          groupId: null,
+          groupName: '',
+          branchId: branch.id,
+          branch: branch.name,
+          handledBy,
+          type,
+          quantity,
+          notes: notes || '',
+        });
+      } else {
+        const group = getGroupById(item.groupId);
+        transactions.push({
+          id: generateId(),
+          date: txDate,
+          itemType: 'book',
+          bookId: item.id,
+          bookTitle: item.title,
+          kitId: null,
+          kitTitle: '',
+          kitType: '',
+          groupId: group?.id || item.groupId,
+          groupName: group?.name || getGroupName(item.groupId),
+          branchId: branch.id,
+          branch: branch.name,
+          handledBy,
+          type,
+          quantity,
+          notes: notes || '',
+        });
+      }
     }
 
     await saveAllData();
@@ -1630,14 +2926,17 @@ function initEventListeners() {
     e.target.reset();
     document.querySelector('input[name="tx-type"][value="IN"]').checked = true;
     renderTransactionGroupsBooks();
+    renderTransactionKits();
     renderAll();
 
     const action = type === 'IN' ? 'استلام' : 'تسليم';
-    showToast(`تم تسجيل ${action} — ${items.length} كتاب · إجمالي ${totalQty} نسخة`);
+    showToast(`تم تسجيل ${action} — ${items.length} عنصر · إجمالي ${totalQty} نسخة`);
   });
 
   document.getElementById('tx-groups-books-panel')?.addEventListener('change', onTxPanelChange);
   document.getElementById('tx-groups-books-panel')?.addEventListener('input', onTxPanelChange);
+  document.getElementById('tx-kits-panel')?.addEventListener('change', onTxKitsPanelChange);
+  document.getElementById('tx-kits-panel')?.addEventListener('input', onTxKitsPanelChange);
   document.getElementById('tx-expand-all')?.addEventListener('click', toggleSelectAllTx);
   document.querySelectorAll('input[name="tx-type"]').forEach(r => {
     r.addEventListener('change', updateStockHint);
@@ -1646,6 +2945,95 @@ function initEventListeners() {
   document.getElementById('btn-export-csv').addEventListener('click', () => {
     exportInventoryExcel();
   });
+
+  document.getElementById('history-tbody')?.addEventListener('click', e => {
+    const deleteBtn = e.target.closest('[data-delete-tx]');
+    if (deleteBtn) {
+      deleteTx(deleteBtn.dataset.deleteTx);
+      return;
+    }
+    const editBtn = e.target.closest('[data-edit-tx]');
+    if (editBtn) openTxEdit(editBtn.dataset.editTx);
+  });
+
+  document.getElementById('history-cards')?.addEventListener('click', e => {
+    const deleteBtn = e.target.closest('[data-delete-tx]');
+    if (deleteBtn) {
+      deleteTx(deleteBtn.dataset.deleteTx);
+      return;
+    }
+    const editBtn = e.target.closest('[data-edit-tx]');
+    if (editBtn) openTxEdit(editBtn.dataset.editTx);
+  });
+
+  document.getElementById('btn-delete-edit-tx')?.addEventListener('click', () => {
+    const id = document.getElementById('edit-tx-id')?.value;
+    if (id) deleteTx(id);
+  });
+
+  document.getElementById('btn-cancel-edit-tx')?.addEventListener('click', closeTxEdit);
+
+  document.getElementById('form-edit-tx')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const id = document.getElementById('edit-tx-id').value;
+    const itemValue = document.getElementById('edit-tx-book').value;
+    const branchId = document.getElementById('edit-tx-branch').value;
+    const type = document.querySelector('input[name="edit-tx-type"]:checked')?.value;
+    const quantity = parseInt(document.getElementById('edit-tx-quantity').value, 10);
+    const handledBy = document.getElementById('edit-tx-person').value.trim();
+    const notes = document.getElementById('edit-tx-notes').value.trim();
+
+    const saved = await saveTxEdit(id, itemValue, branchId, type, quantity, handledBy, notes);
+    if (!saved) return;
+
+    closeTxEdit();
+    renderAll();
+    showToast('تم حفظ تعديلات العملية');
+  });
+
+  ['edit-tx-book', 'edit-tx-quantity'].forEach(id => {
+    document.getElementById(id)?.addEventListener('change', updateEditTxStockHint);
+    document.getElementById(id)?.addEventListener('input', updateEditTxStockHint);
+  });
+  document.querySelectorAll('input[name="edit-tx-type"]').forEach(r => {
+    r.addEventListener('change', updateEditTxStockHint);
+  });
+
+  document.getElementById('inventory-list')?.addEventListener('input', onInventoryInput);
+  document.getElementById('inventory-list')?.addEventListener('change', onInventoryInput);
+  document.getElementById('btn-apply-inventory')?.addEventListener('click', applyInventoryCounts);
+  document.getElementById('btn-clear-inventory')?.addEventListener('click', clearInventoryCounts);
+  document.getElementById('inventory-filter-mismatch')?.addEventListener('change', e => {
+    captureInventoryCounts();
+    inventoryShowMismatchOnly = e.target.checked;
+    renderInventory();
+  });
+
+  document.getElementById('filter-group')?.addEventListener('change', e => {
+    pageFilters.groupId = e.target.value;
+    if (pageFilters.itemKey.startsWith('book:')) {
+      const book = getBookById(pageFilters.itemKey.slice(5));
+      if (pageFilters.groupId && book?.groupId !== pageFilters.groupId) {
+        pageFilters.itemKey = '';
+      }
+    }
+    renderPageFilterBar();
+    renderAll();
+  });
+
+  document.getElementById('filter-item')?.addEventListener('change', e => {
+    pageFilters.itemKey = e.target.value;
+    updatePageFilterUI();
+    renderAll();
+  });
+
+  document.getElementById('filter-branch')?.addEventListener('change', e => {
+    pageFilters.branchId = e.target.value;
+    updatePageFilterUI();
+    renderAll();
+  });
+
+  document.getElementById('page-filter-clear')?.addEventListener('click', clearPageFilters);
 }
 
 // ─── Init ───
